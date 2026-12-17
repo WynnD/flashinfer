@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from ._tuning import MlaCompressQuery, TUNING
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
@@ -10,7 +11,14 @@ from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from ._impl import Caps, _State
 
 
-@program_cache(scope="preparation")
+def _mla_compress_pdl_key(query_payload, device_ordinal):
+    from ._cute import _compress_pdl_enabled
+
+    q = MlaCompressQuery(**dict(query_payload))
+    return (_compress_pdl_enabled(device_ordinal, q.max_tokens),)
+
+
+@program_cache(scope="preparation", context_key=_mla_compress_pdl_key)
 def compile_mla_compress(query_payload, device_ordinal):
     from ._cute import compile_compress
 

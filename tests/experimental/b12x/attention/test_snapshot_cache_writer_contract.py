@@ -175,7 +175,7 @@ def test_cache_writer_pdl_gating_and_compile_spec_keys(monkeypatch):
     assert k_comp_on.use_pdl is True
     assert k_glm_on.use_pdl is True
     assert spec_glm_on.version == 2
-    assert spec_comp_on.version == 3
+    assert spec_comp_on.version == 4
 
     # 1b. Large prefill grids (> 256 tokens) disable consumer PDL even on SM120.
     kv_prefill = torch.empty((257, 512), dtype=torch.bfloat16)
@@ -858,10 +858,15 @@ def test_prepared_unified_decode_validates_h24_q_rope_and_split_swa_metadata() -
     empty_mg_src = inspect.getsource(prefill_mg.s7_empty_row_zero_store_mg)
     assert "output_stride_row % 8 == 0" in empty_mg_src
     assert kv_cache.cache_writer_uses_pdl(cache_format="deepseek_v41", cache_kind="swa")
-    assert not kv_cache.cache_writer_uses_pdl(
+    assert kv_cache.cache_writer_uses_pdl(
         cache_format="deepseek_v41", cache_kind="indexed"
     )
-    assert _cache_writer_pdl_key({"cache_kind": "indexed"}, 0) == (False,)
+    assert not kv_cache.cache_writer_uses_pdl(
+        cache_format="deepseek_v4", cache_kind="indexed"
+    )
+    assert _cache_writer_pdl_key(
+        {"cache_format": "deepseek_v4", "cache_kind": "indexed"}, 0
+    ) == (False,)
 
 
 def test_h24_normalize_mxfp8_outputs_strided_2d_and_validation() -> None:
