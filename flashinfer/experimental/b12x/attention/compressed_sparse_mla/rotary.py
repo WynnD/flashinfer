@@ -18,12 +18,14 @@ from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_c
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_bf16x2
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
+    ld_global_u32,
+    ld_global_v4_u32,
     st_global_u32,
     st_global_v4_u32,
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.preparation import (
     FrozenMapping,
@@ -211,12 +213,18 @@ class _Rotate:
                     nope_vecs = nope_dim // 8
                     if tid < nope_vecs:
                         off_b = Int64(tid) * Int64(16)
-                        w0, w1, w2, w3 = ld_global_nc_v4_u32(x_row_addr + off_b)
+                        if cutlass.const_expr(self.use_pdl):
+                            w0, w1, w2, w3 = ld_global_v4_u32(x_row_addr + off_b)
+                        else:
+                            w0, w1, w2, w3 = ld_global_nc_v4_u32(x_row_addr + off_b)
                         st_global_v4_u32(out_row_addr + off_b, w0, w1, w2, w3)
                     elif tid >= 64 and tid < 64 + rope_pairs:
                         p = tid - 64
                         pair_off_b = Int64(nope_dim * 2) + Int64(p) * Int64(4)
-                        pair_bits = _ld_global_nc_u32(x_row_addr + pair_off_b)
+                        if cutlass.const_expr(self.use_pdl):
+                            pair_bits = ld_global_u32(x_row_addr + pair_off_b)
+                        else:
+                            pair_bits = _ld_global_nc_u32(x_row_addr + pair_off_b)
                         v_even, v_odd = _bf16x2_to_f32x2(pair_bits)
                         cosine = Float32(cs[cs_row + Int64(p)])
                         sine = Float32(cs[cs_row + Int64(rope_pairs + p)])
@@ -262,9 +270,14 @@ class _Rotate:
                                 vec_idx = tid + item * 128
                                 if vec_idx < nope_vecs:
                                     off_b = Int64(vec_idx) * Int64(16)
-                                    w0, w1, w2, w3 = ld_global_nc_v4_u32(
-                                        x_row_addr + off_b
-                                    )
+                                    if cutlass.const_expr(self.use_pdl):
+                                        w0, w1, w2, w3 = ld_global_v4_u32(
+                                            x_row_addr + off_b
+                                        )
+                                    else:
+                                        w0, w1, w2, w3 = ld_global_nc_v4_u32(
+                                            x_row_addr + off_b
+                                        )
                                     st_global_v4_u32(
                                         out_row_addr + off_b, w0, w1, w2, w3
                                     )
@@ -293,9 +306,14 @@ class _Rotate:
                         cosine = Float32(cs[cs_row + Int64(p)])
                         sine = Float32(cs[cs_row + Int64(rope_pairs + p)])
                         if pair_aligned:
-                            pair_bits = _ld_global_nc_u32(
-                                x_rope_addr + Int64(p) * Int64(4)
-                            )
+                            if cutlass.const_expr(self.use_pdl):
+                                pair_bits = ld_global_u32(
+                                    x_rope_addr + Int64(p) * Int64(4)
+                                )
+                            else:
+                                pair_bits = _ld_global_nc_u32(
+                                    x_rope_addr + Int64(p) * Int64(4)
+                                )
                             v_even, v_odd = _bf16x2_to_f32x2(pair_bits)
                             if cutlass.const_expr(self.inverse):
                                 o_even = v_even * cosine + v_odd * sine
@@ -325,25 +343,16 @@ class _Rotate:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-_ROTARY_PDL_MAX_ROWS = 256
-
-
-def _rotary_pdl_enabled(ordinal, max_rows: int) -> bool:
-    return int(max_rows) <= _ROTARY_PDL_MAX_ROWS and bool(
-        sm120_consumer_pdl_enabled(ordinal, default=True)
-    )
-
-
 def _rotation_pdl_key(payload, ordinal):
     query = Query(**dict(payload))
-    return (_rotary_pdl_enabled(ordinal, query.max_rows),)
+    return (sm120_small_grid_pdl_enabled(ordinal, num_tokens=query.max_rows),)
 
 
 @program_cache(scope="preparation", context_key=_rotation_pdl_key)
 def compile_rotation(payload, ordinal):
     query = Query(**dict(payload))
     cs_dtype = getattr(torch, query.cos_sin_dtype)
-    use_pdl = _rotary_pdl_enabled(ordinal, query.max_rows)
+    use_pdl = sm120_small_grid_pdl_enabled(ordinal, num_tokens=query.max_rows)
     key = (
         query.heads,
         query.dim,

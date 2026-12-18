@@ -96,6 +96,7 @@ from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32, rcp_approx
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
+    ld_global_u32,
     ld_global_v4_u32,
     st_global_f32,
     st_global_u32,
@@ -109,7 +110,7 @@ from b12x._lib.intrinsics.quantization import (
     quantize_and_pack_16_fast,
 )
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 
 
 _CACHE_WRITER_PDL_MAX_TOKENS = 256
@@ -117,9 +118,11 @@ _CACHE_WRITER_PDL_MAX_TOKENS = 256
 
 def _cache_writer_pdl_enabled(device, *, num_tokens: int | None = None) -> bool:
     """Gate SM120 consumer PDL on small decode grids so large prefill grids avoid PDL overhead."""
-    if num_tokens is not None and int(num_tokens) > _CACHE_WRITER_PDL_MAX_TOKENS:
-        return False
-    return bool(sm120_consumer_pdl_enabled(device, default=True))
+    return sm120_small_grid_pdl_enabled(
+        device,
+        num_tokens=num_tokens,
+        max_tokens=_CACHE_WRITER_PDL_MAX_TOKENS,
+    )
 
 
 def cache_writer_uses_pdl(
@@ -178,20 +181,22 @@ register_program_cache(_NVFP4_WRITER_COMPILED, lock=_GLM_NEXT_WRITER_LOCK)
 
 
 @dsl_user_op
-def _ld_global_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
-    """Plain (coherent) 32-bit global load."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-            "ld.global.b32 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+def _ld_global_v8_u32(base_ptr: Int64, *, loc=None, ip=None):
+    """Load 256 bits (8 x uint32) from 32-byte-aligned coherent global memory."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+        for i in range(8)
     )
 
 
@@ -269,10 +274,14 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
     the single-level group scales with their minimum floor and omits all bytes
     after the 288-byte E2M1-plus-E4M3 record.
 
-    Thread mapping (128 threads/CTA): threads 0-31 quantize one 16-dim
-    group each (eight coherent 32-bit loads -> exact f32 promote -> E2M1
-    pack + E4M3 scale byte); threads 0-11 zero the [292, 304) pad; thread
-    32 quantizes the RoPE lane to E4M3 with one fp32 per-token scale.
+    Thread mapping (128 threads/CTA): when ``dsv41=True, has_rope=False,
+    per_token_scale=False``, four tokens share a CTA (1 warp/token, 32 lanes =
+    32 groups) with 256-bit (32B-aligned), 128-bit (16B-aligned), or 32-bit
+    global loads (coherent under active SM120 PDL). Otherwise one CTA writes
+    one token: threads 0-31 quantize one 16-dim group each (eight coherent
+    32-bit loads -> exact f32 promote -> E2M1 pack + E4M3 scale byte);
+    threads 0-11 zero the [292, 304) pad; thread 32 quantizes the RoPE lane
+    to E4M3 with one fp32 per-token scale.
     """
 
     def __init__(
@@ -375,7 +384,12 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                     src_addr = get_ptr_as_int64(kv_c, src_elem)
                     vals = cute.make_rmem_tensor((_GROUP_SIZE,), Float32)
                     if (src_addr & Int64(31)) == Int64(0):
-                        w0, w1, w2, w3, w4, w5, w6, w7 = _ld_global_nc_v8_u32(src_addr)
+                        if cutlass.const_expr(self.use_pdl):
+                            w0, w1, w2, w3, w4, w5, w6, w7 = _ld_global_v8_u32(src_addr)
+                        else:
+                            w0, w1, w2, w3, w4, w5, w6, w7 = _ld_global_nc_v8_u32(
+                                src_addr
+                            )
                         pairs = (w0, w1, w2, w3, w4, w5, w6, w7)
                         for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
                             if cutlass.const_expr(self.is_bf16):
@@ -385,8 +399,12 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                             vals[2 * i] = f0
                             vals[2 * i + 1] = f1
                     elif (src_addr & Int64(15)) == Int64(0):
-                        w0, w1, w2, w3 = ld_global_nc_v4_u32(src_addr)
-                        w4, w5, w6, w7 = ld_global_nc_v4_u32(src_addr + Int64(16))
+                        if cutlass.const_expr(self.use_pdl):
+                            w0, w1, w2, w3 = ld_global_v4_u32(src_addr)
+                            w4, w5, w6, w7 = ld_global_v4_u32(src_addr + Int64(16))
+                        else:
+                            w0, w1, w2, w3 = ld_global_nc_v4_u32(src_addr)
+                            w4, w5, w6, w7 = ld_global_nc_v4_u32(src_addr + Int64(16))
                         pairs = (w0, w1, w2, w3, w4, w5, w6, w7)
                         for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
                             if cutlass.const_expr(self.is_bf16):
@@ -397,7 +415,7 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                             vals[2 * i + 1] = f1
                     else:
                         for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
-                            pair = _ld_global_u32(src_addr + Int64(4 * i))
+                            pair = ld_global_u32(src_addr + Int64(4 * i))
                             if cutlass.const_expr(self.is_bf16):
                                 f0, f1 = _bf16x2_to_f32x2(pair)
                             else:
@@ -441,7 +459,7 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
                 )
                 vals = cute.make_rmem_tensor((_GROUP_SIZE,), Float32)
                 for i in cutlass.range_constexpr(_GROUP_SIZE // 2):
-                    pair = _ld_global_u32(
+                    pair = ld_global_u32(
                         get_ptr_as_int64(kv_c, src_elem + Int64(2 * i))
                     )
                     if cutlass.const_expr(self.is_bf16):
@@ -543,7 +561,7 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
             if cutlass.const_expr(self.has_rope) and tid == Int32(_NUM_GROUPS):
                 rope_vals = cute.make_rmem_tensor((_PE_DIM,), Float32)
                 for i in cutlass.range_constexpr(_PE_DIM // 2):
-                    pair = _ld_global_u32(
+                    pair = ld_global_u32(
                         get_ptr_as_int64(
                             k_pe,
                             token.to(Int64) * k_pe_stride + Int64(2 * i),
@@ -623,7 +641,7 @@ class DeepSeekV4CacheWriter:
             group, lane = Int32(thread) // 16, Int32(thread) % 16
             column = Int64(group * 64 + lane * 4)
             source = get_ptr_as_int64(values, Int64(token) * value_stride + column)
-            pair01, pair23 = _ld_global_u32(source), _ld_global_u32(source + 4)
+            pair01, pair23 = ld_global_u32(source), ld_global_u32(source + 4)
             page = get_ptr_as_int64(cache, 0) + (slot // self.page_size) * page_stride
             offset = slot % self.page_size
             payload = page + offset * 576
@@ -772,8 +790,8 @@ class ConcatAndCacheGlmNextMlaKernel:
                 + group.to(Int64) * Int64(self.group_size)
                 + lane.to(Int64) * Int64(4)
             )
-            pair01 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem))
-            pair23 = _ld_global_u32(get_ptr_as_int64(kv_c, src_elem + Int64(2)))
+            pair01 = ld_global_u32(get_ptr_as_int64(kv_c, src_elem))
+            pair23 = ld_global_u32(get_ptr_as_int64(kv_c, src_elem + Int64(2)))
             v0, v1 = _bf16x2_to_f32x2(pair01)
             v2, v3 = _bf16x2_to_f32x2(pair23)
 
@@ -1346,30 +1364,16 @@ def _nvfp4_mla_writer_signature(
     )
 
 
-def _nvfp4_mla_writer_launch(
+def _nvfp4_mla_writer_args(
     kv_c: torch.Tensor,
     k_pe: torch.Tensor,
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-    per_token_scale: bool,
-    has_rope: bool,
-    *,
-    use_pdl: bool | None = None,
-) -> tuple[object, tuple[object, ...], KernelCompileSpec]:
+) -> tuple[object, ...]:
     num_tokens = int(slot_mapping.shape[0])
     block_size = int(kv_cache.shape[1])
     slot_capacity = int(kv_cache.shape[0]) * block_size
-    is_bf16 = kv_c.dtype == torch.bfloat16
-    resolved_pdl = (
-        _cache_writer_pdl_enabled(kv_c.device, num_tokens=num_tokens)
-        if use_pdl is None
-        else bool(use_pdl)
-    )
-    kernel = _build_concat_and_cache_nvfp4_mla_fp8_rope_kernel(
-        block_size, is_bf16, per_token_scale, has_rope, use_pdl=resolved_pdl
-    )
-
-    args = (
+    return (
         _to_kernel_tensor(kv_c, assumed_align=4, leading_dim=1),
         _to_kernel_tensor(k_pe, assumed_align=4, leading_dim=1),
         _to_kernel_tensor(kv_cache, assumed_align=16, leading_dim=2),
@@ -1386,6 +1390,30 @@ def _nvfp4_mla_writer_launch(
         Int32(num_tokens),
         current_cuda_stream(),
     )
+
+
+def _nvfp4_mla_writer_launch(
+    kv_c: torch.Tensor,
+    k_pe: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    per_token_scale: bool,
+    has_rope: bool,
+    *,
+    use_pdl: bool | None = None,
+) -> tuple[object, tuple[object, ...], KernelCompileSpec]:
+    num_tokens = int(slot_mapping.shape[0])
+    block_size = int(kv_cache.shape[1])
+    is_bf16 = kv_c.dtype == torch.bfloat16
+    resolved_pdl = (
+        _cache_writer_pdl_enabled(kv_c.device, num_tokens=num_tokens)
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    kernel = _build_concat_and_cache_nvfp4_mla_fp8_rope_kernel(
+        block_size, is_bf16, per_token_scale, has_rope, use_pdl=resolved_pdl
+    )
+    args = _nvfp4_mla_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
     cache_key = (
         tensor_compile_fact("kv_c", kv_c, dynamic_dims=(0,), dynamic_strides=(0,)),
         tensor_compile_fact("k_pe", k_pe, dynamic_dims=(0,), dynamic_strides=(0,)),
@@ -1471,11 +1499,12 @@ def _concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
     per_token_scale: bool = False,
     has_rope: bool = True,
 ) -> None:
-    num_tokens = int(slot_mapping.shape[0])
-    if num_tokens == 0:
+    if int(slot_mapping.shape[0]) == 0:
         return
+    # Flat op keeps use_pdl device-constant (max_tokens=None) so warming up on
+    # one batch size and capturing a CUDA graph at another never misses cache.
     signature = _nvfp4_mla_writer_signature(
-        kv_c, kv_cache, slot_mapping, per_token_scale, has_rope, max_tokens=num_tokens
+        kv_c, kv_cache, slot_mapping, per_token_scale, has_rope, max_tokens=None
     )
     with _GLM_NEXT_WRITER_LOCK:
         compiled = _NVFP4_WRITER_COMPILED.get(signature)
@@ -1492,17 +1521,9 @@ def _concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
             slot_mapping,
             per_token_scale,
             has_rope,
-            max_tokens=num_tokens,
+            max_tokens=None,
         )
-    _, args, _ = _nvfp4_mla_writer_launch(
-        kv_c,
-        k_pe,
-        kv_cache,
-        slot_mapping,
-        per_token_scale,
-        has_rope,
-        use_pdl=signature[6],
-    )
+    args = _nvfp4_mla_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
     run_compiled(compiled, args)
 
 
