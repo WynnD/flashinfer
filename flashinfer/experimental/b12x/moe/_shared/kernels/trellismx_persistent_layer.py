@@ -1384,7 +1384,6 @@ class TrellisMXPreFFNMegakernel:
         self.n64_repack = (intermediate % 128) != 0
         self.inter_half_tiles = intermediate // 64
         self.inter_k128_ceil = (intermediate + 127) // 128
-        self.inter_k128_h0 = (self.inter_k128_ceil + 1) // 2
 
         self.world_size = int(world_size)
         self.p8_input_mode = str(p8_input_mode)
@@ -1460,7 +1459,9 @@ class TrellisMXPreFFNMegakernel:
         self._ws_off_epoch = self._ws_off_pre_ctrl + _PRE_CTRL_EPOCH * 4
 
         # SMEM union: 20 KiB for full_tail, 16 KiB for ffn_only (fits 2 CTAs/SM in 48 KiB!).
+        # SH1's 2x8 KiB double-buffered cp.async staging requires 16384 B inside the union.
         self._smem_union_bytes = 20480 if self.full_tail else 16384
+        assert 16384 <= self._smem_union_bytes
         self._smem_flag_off = self._smem_union_bytes + 0
         self._smem_task0_off = self._smem_union_bytes + 4
         self._smem_epoch_off = self._smem_union_bytes + 8
@@ -1571,7 +1572,9 @@ class TrellisMXPreFFNMegakernel:
             lane_hi16 = lane >> Int32(4)
             r_swiz = (lane >> Int32(1)) & Int32(3)
             proj_off = proj << Int32(12)
-            ldm_off0 = proj_off + (row_m << Int32(6)) + ((lane_hi16 ^ r_swiz) << Int32(4))
+            ldm_off0 = (
+                proj_off + (row_m << Int32(6)) + ((lane_hi16 ^ r_swiz) << Int32(4))
+            )
             ldm_off1 = (
                 proj_off
                 + (row_m << Int32(6))
@@ -1621,7 +1624,9 @@ class TrellisMXPreFFNMegakernel:
                 # Prefetch kh=1 of current K128 slice into buffer 1 (smem_base + 8192).
                 k_byte_h1 = Int64(kb_off) * Int64(128) + Int64(64)
                 if cutlass.const_expr(self.max_tgs > 1):
-                    cp_async16_u32(smem_base + Int32(8192) + dst_cp, src_cp_g + k_byte_h1)
+                    cp_async16_u32(
+                        smem_base + Int32(8192) + dst_cp, src_cp_g + k_byte_h1
+                    )
                     cp_async16_u32(
                         smem_base + Int32(12288) + dst_cp, src_cp_u + k_byte_h1
                     )
@@ -1870,7 +1875,9 @@ class TrellisMXPreFFNMegakernel:
             if (cutlass.const_expr(self.tg_size == 16) and tg_cnt > Int32(8))
             else Int32(0)
         )
-        tok0_l = g if g < tg_cnt else (tg_cnt - Int32(1) if tg_cnt > Int32(0) else Int32(0))
+        tok0_l = (
+            g if g < tg_cnt else (tg_cnt - Int32(1) if tg_cnt > Int32(0) else Int32(0))
+        )
         act_tok0 = tg_first + tok0_l
         tok1_l = Int32(8) + g
         act_tok1 = tg_first + (
@@ -2115,9 +2122,7 @@ class TrellisMXPreFFNMegakernel:
                     b0, b1 = _ld_global_ca_v2_u32(act_fp8_base0 + Int64(4 * 32 * 4))
                     sfb0_s = _ld_global_ca_u32(act_sf_base0 + Int64(4 * 4)) >> sf_shift
                     sfa_s = (
-                        _ld_sh_dn(
-                            sfa_ot_base + Int64(4 * 128 + sf_lane_off) * Int64(4)
-                        )
+                        _ld_sh_dn(sfa_ot_base + Int64(4 * 128 + sf_lane_off) * Int64(4))
                         >> sf_shift
                     )
                     w0, w1, w2, w3 = ldmatrix_x4_u32(smem_base + ldm_off)
@@ -2227,9 +2232,7 @@ class TrellisMXPreFFNMegakernel:
                 if ok0 != Int32(0):
                     st_global_v4_u32(dst0, p0, p1, p2, p3)
                 else:
-                    st_global_v4_u32(
-                        dst0, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                    )
+                    st_global_v4_u32(dst0, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         elif cutlass.const_expr(self.tg_size == 16):
             if two_tile != Int32(0) and k_quarter == Int32(1):
                 tok_l1 = Int32(8) + tok_l
@@ -3208,14 +3211,6 @@ class TrellisMXPreFFNMegakernel:
                         sh_gu_sfa_base,
                     )
 
-        # Early SM120 PDL: every CTA has finished P8 input prep, router/top-k, and SH1.
-        # Release dependent grid launch BEFORE SH2 so surplus CTAs exiting after the
-        # guarded cursor claim free SMs for P8's entry grid launch/prologue while SH2
-        # executes (P8's griddepcontrol_wait() still guarantees full visibility of all
-        # PreFFN stores before P8 reads any global memory).
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
-
         # SH2 -> shared_out [M, 5120] BF16 (160 tiles of ot=32 rows per token group)
         # Guarded cursor claim before sh_gu_ready wait: surplus CTAs skip both
         # the global atomic and the sh_gu_ready spin-wait.
@@ -3316,6 +3311,12 @@ class TrellisMXPreFFNMegakernel:
                 Int32(1) if prev_cta == Int32(self.grid_ctas - 1) else Int32(0),
             )
         cute.arch.sync_threads()
+
+        # Every CTA has completed and released all output stores; fire PDL BEFORE
+        # the final CTA's internal workspace reset so P8 FC1's grid launch and
+        # prologue overlap workspace counter/table zeroing.
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
         if ld_shared_i32(smem_flag) == Int32(1):
             if tid_f < Int32(_PRE_CTRL_WORDS - 1):
