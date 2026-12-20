@@ -1,3 +1,19 @@
+# Copyright (c) 2026 by the b12x authors.
+# Persistent post-attention decoder pipeline architecture derived in part from
+# Fraser Price's SM120 DeepSeek-V4.1 decoder (Copyright 2026 Fraser Price, Apache-2.0; see NOTICE).
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Modular CuTe DSL device helpers for Phase B pre-FFN attention-output tail stages.
 
 Implements the complete pre-FFN pipeline in pure native CuTe DSL (0 raw .cu files):
