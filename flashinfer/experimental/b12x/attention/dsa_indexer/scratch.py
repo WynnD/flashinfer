@@ -846,14 +846,15 @@ def _resolve_indexer_paged_route(
     caps: B12XIndexerPagedScratchCaps,
     *,
     supertile_tokens: int,
+    compute_capability: tuple[int, int] | None = None,
 ) -> tuple[str, int | None]:
     route = str(caps.route)
     prefill_block_k: int | None = None
-    device = torch.device(caps.device)
-    compute_capability: tuple[int, int] | None = None
-    if device.type == "cuda":
-        props = torch.cuda.get_device_properties(device)
-        compute_capability = (int(props.major), int(props.minor))
+    if compute_capability is None:
+        device = torch.device(caps.device)
+        if device.type == "cuda":
+            props = torch.cuda.get_device_properties(device)
+            compute_capability = (int(props.major), int(props.minor))
     if route == INDEXER_PAGED_ROUTE_AUTO:
         if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             route = INDEXER_PAGED_ROUTE_PACKED_CONTIGUOUS
@@ -885,6 +886,7 @@ def _resolve_indexer_paged_route(
             valid_q_rows=int(caps.max_q_rows),
             k_rows=int(supertile_tokens),
             num_heads=int(caps.num_q_heads),
+            compute_capability=compute_capability,
         )
         if prefill_block_k is None:
             prefill_block_k = _INDEXER_CONTIGUOUS_PREFILL_BLOCK_K
@@ -947,9 +949,15 @@ def _indexer_paged_scratch_layout(
             "paged indexer supertile width must be divisible by page_size, "
             f"got supertile_tokens={supertile_tokens}, page_size={page_size}"
         )
+    device = torch.device(caps.device)
+    compute_capability: tuple[int, int] | None = None
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        compute_capability = (int(props.major), int(props.minor))
     route, prefill_block_k = _resolve_indexer_paged_route(
         caps,
         supertile_tokens=supertile_tokens,
+        compute_capability=compute_capability,
     )
     supertile_pages = max(1, supertile_tokens // page_size)
     max_chunks = max(
@@ -967,7 +975,6 @@ def _indexer_paged_scratch_layout(
         * _PAGED_INDEX_TILE_BLOCK_Q
         * _PAGED_INDEX_TILE_BLOCK_K,
     )
-    device = torch.device(caps.device)
     if device.type == "cuda":
         num_sms = effective_cooperative_sms(
             device,
@@ -979,7 +986,13 @@ def _indexer_paged_scratch_layout(
     persistent_scorer_ctas = max(num_sms * 4, 1)
     if max_q_rows >= 4:
         persistent_scorer_ctas = max(persistent_scorer_ctas // 2, 1)
-    stream_scorer_ctas = max(1, (num_sms + max_q_rows - 1) // max_q_rows)
+    from b12x.attention.dsa_indexer.kernel import _resolve_stream_scorer_ctas_for_sms
+
+    stream_scorer_ctas = _resolve_stream_scorer_ctas_for_sms(
+        num_sms=num_sms,
+        q_rows=max_q_rows,
+        compute_capability=compute_capability,
+    )
     fused_ctas_per_group = 1
     fused_merge_threshold = 0
     fused_pack_elements = 0
