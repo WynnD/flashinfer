@@ -1,4 +1,6 @@
 # Copyright (c) 2026 by the b12x authors.
+# Persistent post-attention decoder pipeline architecture derived in part from
+# Fraser Price's SM120 DeepSeek-V4.1 decoder (Copyright 2026 Fraser Price, Apache-2.0; see NOTICE).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
