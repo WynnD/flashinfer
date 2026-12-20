@@ -39,8 +39,15 @@ def _consumer_warps(query):
     if query.head_dim_vo >= 256:
         return 4
     if is_nvfp4_kv_format(query.kv_dtype):
-        rows = query.group_size * query.max_q_per_req
-        return 4 if (rows + 15) // 16 <= 4 else 8
+        # NVFP4 decode/verify uses ~238 regs/thread; 8 consumer warps (288 threads)
+        # exceeds the 65536-reg SM12x CTA budget (227 regs/thread) and collapses in
+        # ptxas to 40 regs with ~1.5 KiB/thread local-memory spills (7-18x slower).
+        # Prefer 4 consumer warps (160 threads, 0 spills) whenever the finest valid
+        # head split fits <= 64 packed query rows per CTA.
+        min_rows = (
+            query.group_size // _head_split_choices(query)[-1]
+        ) * query.max_q_per_req
+        return 4 if min_rows <= 64 else 8
     return 8
 
 
@@ -206,10 +213,8 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
         else:
             planes = (query.head_dim_qk + query.head_dim_vo) // 64
         ring = planes * num_stages * plane
-    combine = (
-        _consumer_warps(query) * (vo // 16) * 8 * 32
-        + 2 * _consumer_warps(query) * 2 * 32
-    ) * 4
+    ncw = _consumer_warps(query)
+    combine = (ncw * (vo // 16) * 8 * 32 + 2 * ncw * 2 * 32) * 4
     extra = MSA_SMEM_BYTES if query.msa_block_sparse else 0
     return max(ring, combine) + extra
 
@@ -266,6 +271,10 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     head_dim_qk <= 128, head_dim_vo <= 128, group_size * max_q_per_req <= 64,
     and max_batch * num_kv_heads >= 4) as well as single-split budgets
     (max_splits <= 1) unsplit to eliminate partial buffers and merge launches.
+    For NVFP4 KV formats (head_dim_vo < 256), _consumer_warps prefers 4
+    consumer warps (num_stages=12, <= 64 packed query rows per CTA via
+    head_splits) whenever a legal head split fits, avoiding SM12x register
+    spills at 8 consumer warps.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     is_sm121 = _is_sm121(device)
@@ -403,7 +412,7 @@ TUNING = TuningContract(
         Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     parameters=_parameters,
     materialize=_materialize,
 )
