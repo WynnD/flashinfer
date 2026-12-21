@@ -240,12 +240,10 @@ def _resolve_exl3_hadamard_128(hadamard_128):
     if hadamard_128 is None:
         try:
             import exllamav3_ext
-        except ImportError as exc:
-            raise RuntimeError(
-                "run_trellis256_dense requires exllamav3_ext.had_r_128 for the "
-                "EXL3 input/output rotations"
-            ) from exc
-        hadamard_128 = exllamav3_ext.had_r_128
+            hadamard_128 = exllamav3_ext.had_r_128
+        except ImportError:
+            from b12x._lib.hadamard import had_r_128
+            hadamard_128 = had_r_128
     elif not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)
     if not callable(hadamard_128):
@@ -369,7 +367,8 @@ def _run_trellis256_dense_current_device(
         dtype=compute_dtype,
         device=x.device,
     )
-    if x.dtype == torch.float16:
+    mixed_had = bool(getattr(hadamard_128, "_supports_mixed_dtype", False))
+    if x.dtype == torch.float16 or mixed_had:
         x_f16 = x
     else:
         input_f16 = _trellis_dense_buffer(
@@ -500,7 +499,7 @@ def _run_trellis256_dense_current_device(
         )
         gemm_output_f16.copy_(gemm_output)
         gemm_f16 = gemm_output_f16
-    if output.dtype == torch.float16:
+    if output.dtype == torch.float16 or mixed_had:
         hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
     else:
         output_f16 = _trellis_dense_buffer(

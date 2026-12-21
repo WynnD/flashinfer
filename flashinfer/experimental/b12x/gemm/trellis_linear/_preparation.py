@@ -85,10 +85,30 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
 
     query = TrellisQuery(**dict(query_payload))
     config = TrellisConfig.from_config(FrozenMapping(config_payload))
+    if config.backend == "small_m_gemv":
+        from ._small_m_gemv import compile_small_m_gemv
+
+        return {
+            "small_m_gemv": compile_small_m_gemv(
+                query.max_rows,
+                query.in_features,
+                query.out_features,
+                query.bits,
+                query.input_dtype,
+                query.output_dtype,
+                sm_count,
+                ordinal,
+            )
+        }
     element_dtype = "fp16" if query.compute_dtype == "float16" else "bf16"
     route_blocks = (query.max_rows + config.block_rows - 1) // config.block_rows
+    from b12x._lib.hadamard import _compile_hadamard_128
+
+    in_dt_name = "bfloat16" if query.input_dtype == "bfloat16" else "float16"
     with torch.cuda.device(ordinal):
         return {
+            "had_pre": _compile_hadamard_128(in_dt_name, "float16", "float16", True, False, ordinal),
+            "had_post": _compile_hadamard_128("float16", in_dt_name, "float16", False, True, ordinal),
             "gemm": compile_w4a16_gemm(
                 size_m=query.max_rows,
                 size_n=query.out_features,
@@ -114,6 +134,16 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
 
 
 def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -> int:
+    if config.backend == "small_m_gemv":
+        from ._small_m_gemv import small_m_gemv_scratch_elements
+
+        return small_m_gemv_scratch_elements(
+            m_rows=query.max_rows,
+            size_k=query.in_features,
+            size_n=query.out_features,
+            bits=query.bits,
+            sm_count=sm_count,
+        )
     from b12x.moe._shared.kernels.w4a16.host import packed_gemm_scratch_elements
 
     route_slots = (
@@ -164,9 +194,14 @@ class _TrellisExecutionState:
     hadamard_128: object
     grid_cap: int
     c_tmp_owner: tuple[object, ...] | None
+    small_m_kernel: object | None = None
+    small_m_partials: torch.Tensor | None = None
+    small_m_counters: torch.Tensor | None = None
 
     @property
     def __b12x_dependencies__(self):
+        if self.small_m_kernel is not None:
+            return (self.small_m_kernel,)
         return (self.launch.kernel,)
 
     def run(
@@ -207,6 +242,17 @@ class _TrellisExecutionState:
                 raise ValueError(
                     f"Trellis {name} workspace form differs from preparation"
                 )
+        if self.small_m_kernel is not None:
+            from ._small_m_gemv import run_small_m_gemv
+
+            return run_small_m_gemv(
+                x,
+                self.weight,
+                compiled=self.small_m_kernel,
+                partials=self.small_m_partials,
+                counters=self.small_m_counters,
+                output=output,
+            )
         return run_trellis256_dense(
             x,
             self.weight,
@@ -372,6 +418,25 @@ def plan(
                 _INTERNAL_C_TMPS[c_tmp_owner] = scratch
         else:
             scratch = c_tmp
+        if config.backend == "small_m_gemv":
+            from ._small_m_gemv import get_small_m_counters
+
+            counters = get_small_m_counters(
+                resolved_device, scratch, query.out_features // 128
+            )
+            return _TrellisExecutionState(
+                query=query,
+                weight=weight,
+                device=resolved_device,
+                launch=None,
+                execution_lut=None,
+                hadamard_128=_resolve_exl3_hadamard_128(hadamard_128),
+                grid_cap=0,
+                c_tmp_owner=c_tmp_owner,
+                small_m_kernel=programs["small_m_gemv"],
+                small_m_partials=scratch,
+                small_m_counters=counters,
+            )
         launch = _W4A16GemmLaunch(kernel=programs["gemm"], c_tmp=scratch)
         from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
 

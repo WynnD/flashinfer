@@ -135,6 +135,17 @@ def validate_config(query, config, device):
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _w4a16_num_regs,
     )
+    from ._small_m_gemv import is_small_m_gemv_eligible
+
+    if isinstance(config, TrellisConfig) and config.backend == "small_m_gemv":
+        if (
+            not is_small_m_gemv_eligible(query, device)
+            or config.block_rows != 8
+            or config.tile_k != 128
+            or config.tile_n != 128
+        ):
+            raise ValueError("invalid small_m_gemv Trellis launch decision")
+        return
 
     if (
         not isinstance(config, TrellisConfig)
@@ -368,9 +379,14 @@ def default_config(query, device):
     from b12x.moe._shared.kernels.w4a16.kernel.execution import (
         _trellis256_dense_launch_geometry,
     )
+    from ._small_m_gemv import is_small_m_gemv_eligible
 
     if device is None:
         raise ValueError("Trellis launch selection requires the device SM count")
+    if is_small_m_gemv_eligible(query, device):
+        return TrellisConfig(
+            backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128
+        )
     sm121_default = _sm121_wave_filling_default(query, device)
     if sm121_default is not None:
         return sm121_default
@@ -401,11 +417,25 @@ def launch_options(query, config):
 
 
 def _tuning_parameters(query, device):
+    from ._small_m_gemv import is_small_m_gemv_eligible
+
+    if is_small_m_gemv_eligible(query, device):
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "backend": ("small_m_gemv",),
+                "block_rows": (8,),
+                "tile_k": (128,),
+                "tile_n": (128,),
+            },
+            autotune_effort=query.autotune_effort,
+        )
     # These axes are the native override domain; validate_config checks the
     # interdependent CTA-thread, register, shared-memory and packed-layout constraints.
     return ParameterSpace.create(
         TUNING.knobs,
         values={
+            "backend": ("cutedsl",),
             "tile_n": (256,) if query.weight_layout.endswith("_n") else (64, 128, 256),
         },
         autotune_effort=query.autotune_effort,
@@ -425,9 +455,9 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_config,
     default_config=default_config,
-    candidate_contract_version=5,
+    candidate_contract_version=6,
     knobs=(
-        Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
+        Knob(name="backend", values=("cutedsl", "small_m_gemv"), binding=ParameterBinding.COMPILE),
         Knob(
             name="block_rows",
             values=(8, 16, 32, 48, 64),
