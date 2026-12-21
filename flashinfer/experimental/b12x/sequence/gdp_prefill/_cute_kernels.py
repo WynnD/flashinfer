@@ -1624,22 +1624,23 @@ class _RecurrenceKernel:
         stage_base = shared_ptr_to_u32(s_stage.iterator)
         full_bar = mbar.iterator
         empty_bar = mbar.iterator + self.stages
-        if thread == Int32(0):
-            for stage_idx in cutlass.range_constexpr(self.stages):
-                if cutlass.const_expr(supports_pdl()):
+        if cutlass.const_expr(supports_pdl()):
+            if thread == Int32(0):
+                for stage_idx in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(full_bar + stage_idx, Int32(33))
                     cute.arch.mbarrier_init(
                         empty_bar + stage_idx, Int32(self.mma_warps)
                     )
-                else:
+            cute.arch.mbarrier_init_fence()
+        else:
+            if thread == Int32(0):
+                for stage_idx in cutlass.range_constexpr(self.stages):
                     _mbarrier_init_sm80(
                         shared_ptr_to_u32(full_bar + stage_idx), Int32(33)
                     )
                     _mbarrier_init_sm80(
                         shared_ptr_to_u32(empty_bar + stage_idx), Int32(self.mma_warps)
                     )
-        if cutlass.const_expr(supports_pdl()):
-            cute.arch.mbarrier_init_fence()
         if rank >= Int32(0):
             entry = thread
             while entry < Int32(self.window_tiles + 1):
@@ -2184,11 +2185,12 @@ class _RecurrenceKernel:
                     # Fence generic SMEM reads before releasing stage to producer.
                     if cutlass.const_expr(supports_pdl()):
                         cute.arch.fence_view_async_shared()
-                    cute.arch.sync_warp()
-                    if lane == Int32(0):
-                        if cutlass.const_expr(supports_pdl()):
+                        cute.arch.sync_warp()
+                        if lane == Int32(0):
                             cute.arch.mbarrier_arrive(empty_bar + stage)
-                        else:
+                    else:
+                        cute.arch.sync_warp()
+                        if lane == Int32(0):
                             _mbarrier_arrive_sm80(shared_ptr_to_u32(empty_bar + stage))
                     if stage == Int32(self.stages - 1):
                         cons_phase = cons_phase ^ Int32(1)

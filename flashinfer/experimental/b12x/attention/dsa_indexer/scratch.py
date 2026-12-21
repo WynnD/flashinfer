@@ -990,7 +990,7 @@ def _resolve_indexer_paged_route(
     ):
         return INDEXER_PAGED_ROUTE_GROUPED, None
     if route == INDEXER_PAGED_ROUTE_AUTO:
-        if compute_capability is not None and compute_capability < (9, 0):
+        if compute_capability is not None and compute_capability <= (8, 9):
             route = INDEXER_PAGED_ROUTE_TILED
         elif bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             from b12x.attention.dsa_indexer.fp8_prefill_fused import (
