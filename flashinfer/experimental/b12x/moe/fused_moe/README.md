@@ -97,7 +97,17 @@ expert for NVFP4 W4A4 and packed W4A16, and from 8 tokens through 32 routed
 rows per expert for noncompact MXFP4 W4A8. These density limits use total routed
 rows divided by the declared expert count. NVFP4 switches to M32 at 12 rows
 per expert and eligible materialized M128 at 48; noncompact MXFP4 uses M32
-from 16 rows per expert and retains its dense M64 crossover. These are untuned
+from 16 rows per expert and retains its dense M64 crossover. For SM120 MXFP4
+W4A8 `dynamic` `M64`/`M128` prefill above 32 routed rows per expert
+(`num_tokens < 3072`) across both compact-N64 and noncompact layouts, small
+expert tables (`num_experts <= 128`) whose total expanded UE8M0 scale-plane
+footprint fits within 48 MiB default to expanded CSF scales so avoiding
+repeated inline CSF unpacking inside the MMA loop outweighs per-call expansion
+while keeping the expanded planes L2-resident. Larger expert tables
+(`num_experts >= 129`) and wider `num_experts <= 128` shapes whose expanded
+scale planes exceed 48 MiB (for example `E=128, H=6144, I=768` at 54 MiB)
+retain inline CSF up to `dynamic_tile_m * num_experts` until the 3072-token
+full-inline suppression threshold. These are untuned
 defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
 to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
