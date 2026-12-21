@@ -240,9 +240,11 @@ def _resolve_exl3_hadamard_128(hadamard_128):
     if hadamard_128 is None:
         try:
             import exllamav3_ext
+
             hadamard_128 = exllamav3_ext.had_r_128
         except ImportError:
             from b12x._lib.hadamard import had_r_128
+
             hadamard_128 = had_r_128
     elif not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)

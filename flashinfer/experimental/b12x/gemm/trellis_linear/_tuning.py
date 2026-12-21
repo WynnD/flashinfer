@@ -457,7 +457,11 @@ TUNING = TuningContract(
     default_config=default_config,
     candidate_contract_version=6,
     knobs=(
-        Knob(name="backend", values=("cutedsl", "small_m_gemv"), binding=ParameterBinding.COMPILE),
+        Knob(
+            name="backend",
+            values=("cutedsl", "small_m_gemv"),
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(
             name="block_rows",
             values=(8, 16, 32, 48, 64),

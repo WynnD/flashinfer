@@ -107,8 +107,12 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
     in_dt_name = "bfloat16" if query.input_dtype == "bfloat16" else "float16"
     with torch.cuda.device(ordinal):
         return {
-            "had_pre": _compile_hadamard_128(in_dt_name, "float16", "float16", True, False, ordinal),
-            "had_post": _compile_hadamard_128("float16", in_dt_name, "float16", False, True, ordinal),
+            "had_pre": _compile_hadamard_128(
+                in_dt_name, "float16", "float16", True, False, ordinal
+            ),
+            "had_post": _compile_hadamard_128(
+                "float16", in_dt_name, "float16", False, True, ordinal
+            ),
             "gemm": compile_w4a16_gemm(
                 size_m=query.max_rows,
                 size_n=query.out_features,
@@ -129,7 +133,7 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
                 trellis_pair_kind=query.pair_kind,
                 trellis_rate_axis=query.rate_axis,
                 dense_route_fast_path=True,
-            )
+            ),
         }
 
 

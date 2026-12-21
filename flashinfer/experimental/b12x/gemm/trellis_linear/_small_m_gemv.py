@@ -65,17 +65,12 @@ from b12x.moe._shared.trellis_codebooks import (
 _INV_SQRT_128 = 1.0 / math.sqrt(128.0)
 _MAX_SMALL_M_ROWS = 8
 _MAX_SPLIT_K = 12
-_COUNTERS_POOL: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def is_small_m_gemv_eligible(query, device) -> bool:
     """Return True when this TrellisQuery should use the fused Ampere/Ada small-M GEMV."""
     cc = getattr(device, "compute_capability", None)
-    if (
-        not isinstance(cc, tuple)
-        or len(cc) < 2
-        or cc >= (9, 0)
-    ):
+    if not isinstance(cc, tuple) or len(cc) < 2 or cc >= (9, 0):
         return False
     return (
         1 <= int(query.max_rows) <= _MAX_SMALL_M_ROWS
@@ -147,24 +142,17 @@ def small_m_gemv_scratch_elements(
 def get_small_m_counters(
     device: torch.device, scratch: torch.Tensor, min_blocks: int
 ) -> torch.Tensor:
-    """Return a zero-initialized uint32 counter buffer dedicated to ``scratch``'s stream pool."""
-    key = (int(device.index or 0), int(scratch.data_ptr()))
+    """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``."""
+    from b12x._lib.device_constants import get_device_constant
+
     needed = max(4096, int(min_blocks))
-    buf = _COUNTERS_POOL.get(key)
-    if buf is None or int(buf.numel()) < needed:
-        from contextlib import nullcontext
-        ctx = nullcontext()
-        try:
-            from ignition.preparation.persistent import active_core_storage
-            storage = active_core_storage()
-            if storage is not None:
-                ctx = storage.retained_storage()
-        except Exception:
-            pass
-        with ctx:
-            buf = torch.zeros((needed,), dtype=torch.uint32, device=device)
-        _COUNTERS_POOL[key] = buf
-    return buf
+    bucket = 1 << (needed - 1).bit_length()
+    key = ("trellis_linear.small_m_counters", int(scratch.data_ptr()), bucket)
+    return get_device_constant(
+        key,
+        device,
+        lambda dev, alloc: alloc((bucket,), dtype=torch.uint32, device=dev).zero_(),
+    )
 
 
 @cute.jit
@@ -216,7 +204,9 @@ class TrellisMul1FusedSmallMKernel:
         if not (1 <= m_rows <= _MAX_SMALL_M_ROWS):
             raise ValueError(f"m_rows must be in 1..8, got {m_rows}")
         if size_k % 128 != 0 or size_n % 128 != 0:
-            raise ValueError(f"K and N must be multiples of 128, got K={size_k}, N={size_n}")
+            raise ValueError(
+                f"K and N must be multiples of 128, got K={size_k}, N={size_n}"
+            )
         if warps_k not in (2, 4, 8):
             raise ValueError(f"warps_k must be 2, 4, or 8, got {warps_k}")
         self.m_rows = int(m_rows)
@@ -273,11 +263,15 @@ class TrellisMul1FusedSmallMKernel:
             v_idx = Int32(i * 32) + lane
             if cutlass.const_expr((i + 1) * 32 <= self.block8_v4):
                 off = v_idx * Int32(16)
-                cp_async4_shared_global(smem_stage_u32 + off, gmem_row_base + Int64(off))
+                cp_async4_shared_global(
+                    smem_stage_u32 + off, gmem_row_base + Int64(off)
+                )
             else:
                 if v_idx < Int32(self.block8_v4):
                     off = v_idx * Int32(16)
-                    cp_async4_shared_global(smem_stage_u32 + off, gmem_row_base + Int64(off))
+                    cp_async4_shared_global(
+                        smem_stage_u32 + off, gmem_row_base + Int64(off)
+                    )
 
     @cute.kernel
     def kernel(
@@ -339,7 +333,9 @@ class TrellisMul1FusedSmallMKernel:
             acc[jj, 3] = Float32(0.0)
 
         c_base = (Int32(self.k128_chunks) * Int32(k_split)) // Int32(self.split_k)
-        c_end = (Int32(self.k128_chunks) * (Int32(k_split) + Int32(1))) // Int32(self.split_k)
+        c_end = (Int32(self.k128_chunks) * (Int32(k_split) + Int32(1))) // Int32(
+            self.split_k
+        )
 
         n_tile_base = Int32(n_block) * Int32(8)
         k_tile_stride_bytes = Int64(self.n_tiles) * Int64(self.tile_u32) * Int64(4)
@@ -388,7 +384,9 @@ class TrellisMul1FusedSmallMKernel:
                     kt_next = kt_cur + Int32(self.warps_k)
                     self._issue_cp_async_8tiles(
                         my_w_base + next_stage * stage_w_stride_bytes,
-                        trellis_ptr + Int64(kt_next) * k_tile_stride_bytes + n_block_byte_off,
+                        trellis_ptr
+                        + Int64(kt_next) * k_tile_stride_bytes
+                        + n_block_byte_off,
                         lane,
                     )
                     cute.arch.cp_async_commit_group()
@@ -398,7 +396,9 @@ class TrellisMul1FusedSmallMKernel:
                         kt_next = (c + Int32(1)) * Int32(8) + warp
                         self._issue_cp_async_8tiles(
                             my_w_base + next_stage * stage_w_stride_bytes,
-                            trellis_ptr + Int64(kt_next) * k_tile_stride_bytes + n_block_byte_off,
+                            trellis_ptr
+                            + Int64(kt_next) * k_tile_stride_bytes
+                            + n_block_byte_off,
                             lane,
                         )
                         cute.arch.cp_async_commit_group()
@@ -416,12 +416,16 @@ class TrellisMul1FusedSmallMKernel:
                 cur_smem_w = my_w_base + stage * stage_w_stride_bytes
                 for jj in cutlass.range_constexpr(8):
                     t_s_base = cur_smem_w + Int32(jj * self.tile_u32 * 4)
-                    if cutlass.const_expr(self.is_half_bit and self.half_bits in (3, 5)):
+                    if cutlass.const_expr(
+                        self.is_half_bit and self.half_bits in (3, 5)
+                    ):
                         va = ld_shared_u32(t_s_base + ia * Int32(4))
                         vb = ld_shared_u32(t_s_base + ib * Int32(4))
                         wa = _funnel256(va, vb, s2)
                         wb = _funnel256(va, vb, early_shift)
-                        o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(wa, wb, self.bits)
+                        o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(
+                            wa, wb, self.bits
+                        )
                     elif cutlass.const_expr(self.is_half_bit):
                         vb0 = ld_shared_u32(t_s_base + ib0 * Int32(4))
                         vb1 = ld_shared_u32(t_s_base + ib1 * Int32(4))
@@ -429,13 +433,17 @@ class TrellisMul1FusedSmallMKernel:
                         va1 = ld_shared_u32(t_s_base + ia1 * Int32(4))
                         wb = _funnel256(vb0, vb1, sb)
                         wa = _funnel256(va0, va1, sa)
-                        o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(wa, wb, self.bits)
+                        o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(
+                            wa, wb, self.bits
+                        )
                     elif cutlass.const_expr(self.bits <= 4):
                         va = ld_shared_u32(t_s_base + ia * Int32(4))
                         vb = ld_shared_u32(t_s_base + ib * Int32(4))
                         wa = _funnel256(va, vb, s2)
                         wb = _funnel256(va, vb, s2 + Int32(4 * int(self.bits)))
-                        o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(wa, wb, self.bits)
+                        o0, o1, o2, o3 = packed_dequant_mul1_to_half2x4(
+                            wa, wb, self.bits
+                        )
                     elif cutlass.const_expr(self.bits == 5):
                         vb0 = ld_shared_u32(t_s_base + ib0 * Int32(4))
                         vb1 = ld_shared_u32(t_s_base + ib1 * Int32(4))
@@ -449,12 +457,21 @@ class TrellisMul1FusedSmallMKernel:
                         z1 = ld_shared_u32(t_s_base + i1 * Int32(4))
                         z2 = ld_shared_u32(t_s_base + i2 * Int32(4))
                         wa, wb = trellis_align_stream_u32x2(z0, z1, z2, s2, delta)
-                        o0, o1, o2, o3 = packed_dequant_mul1_stream_to_half2x4(wa, wb, 6)
+                        o0, o1, o2, o3 = packed_dequant_mul1_stream_to_half2x4(
+                            wa, wb, 6
+                        )
 
                     d0, d1, d2, d3 = f16_mma_rhs_fragments_as_mma_a_m16n8k16_f32(
-                        acc[jj, 0], acc[jj, 1], acc[jj, 2], acc[jj, 3],
-                        o0, o2, o1, o3,
-                        a0, a1,
+                        acc[jj, 0],
+                        acc[jj, 1],
+                        acc[jj, 2],
+                        acc[jj, 3],
+                        o0,
+                        o2,
+                        o1,
+                        o3,
+                        a0,
+                        a1,
                     )
                     acc[jj, 0] = d0
                     acc[jj, 1] = d1
@@ -477,12 +494,16 @@ class TrellisMul1FusedSmallMKernel:
             row_base = red_my_base + m0 * Int32(128 * 4)
             for jj in cutlass.range_constexpr(8):
                 st_shared_f32(row_base + (Int32(jj * 16) + gid) * Int32(4), acc[jj, 0])
-                st_shared_f32(row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc[jj, 2])
+                st_shared_f32(
+                    row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc[jj, 2]
+                )
         if m1 < Int32(self.m_rows):
             row_base = red_my_base + m1 * Int32(128 * 4)
             for jj in cutlass.range_constexpr(8):
                 st_shared_f32(row_base + (Int32(jj * 16) + gid) * Int32(4), acc[jj, 1])
-                st_shared_f32(row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc[jj, 3])
+                st_shared_f32(
+                    row_base + (Int32(jj * 16 + 8) + gid) * Int32(4), acc[jj, 3]
+                )
 
         cute.arch.sync_threads()
 
@@ -496,36 +517,73 @@ class TrellisMul1FusedSmallMKernel:
 
             m = warp
             while m < Int32(self.m_rows):
-                v0 = Float32(0.0); v1 = Float32(0.0); v2 = Float32(0.0); v3 = Float32(0.0)
+                v0 = Float32(0.0)
+                v1 = Float32(0.0)
+                v2 = Float32(0.0)
+                v3 = Float32(0.0)
                 c0 = lane * Int32(4)
                 for w in cutlass.range_constexpr(self.warps_k):
-                    rbase = smem_union_base + Int32(w) * red_warp_stride + (m * Int32(128) + c0) * Int32(4)
+                    rbase = (
+                        smem_union_base
+                        + Int32(w) * red_warp_stride
+                        + (m * Int32(128) + c0) * Int32(4)
+                    )
                     v0 = v0 + ld_shared_f32(rbase + Int32(0))
                     v1 = v1 + ld_shared_f32(rbase + Int32(4))
                     v2 = v2 + ld_shared_f32(rbase + Int32(8))
                     v3 = v3 + ld_shared_f32(rbase + Int32(12))
                 b_0, b_1, b_2, b_3 = _wht128_warp(v0, v1, v2, v3, lane)
-                b_0 = b_0 * s0; b_1 = b_1 * s1; b_2 = b_2 * s2_v; b_3 = b_3 * s3
-                out_addr = out_ptr + (Int64(m) * Int64(self.size_n) + Int64(col_base)) * Int64(2)
+                b_0 = b_0 * s0
+                b_1 = b_1 * s1
+                b_2 = b_2 * s2_v
+                b_3 = b_3 * s3
+                out_addr = out_ptr + (
+                    Int64(m) * Int64(self.size_n) + Int64(col_base)
+                ) * Int64(2)
                 if cutlass.const_expr(self.out_is_bf16):
-                    st_global_v2_u32(out_addr, pack_f32x2_to_bfloat2(b_0, b_1), pack_f32x2_to_bfloat2(b_2, b_3))
+                    st_global_v2_u32(
+                        out_addr,
+                        pack_f32x2_to_bfloat2(b_0, b_1),
+                        pack_f32x2_to_bfloat2(b_2, b_3),
+                    )
                 else:
-                    st_global_v2_u32(out_addr, pack_f32x2_to_half2(b_0, b_1), pack_f32x2_to_half2(b_2, b_3))
+                    st_global_v2_u32(
+                        out_addr,
+                        pack_f32x2_to_half2(b_0, b_1),
+                        pack_f32x2_to_half2(b_2, b_3),
+                    )
                 m = m + Int32(self.warps_k)
         else:
-            part_base_block = partials_ptr + Int64(n_block) * Int64(self.split_k * self.m_rows * 128) * Int64(4)
-            part_my = part_base_block + Int64(k_split) * Int64(self.m_rows * 128) * Int64(4)
+            part_base_block = partials_ptr + Int64(n_block) * Int64(
+                self.split_k * self.m_rows * 128
+            ) * Int64(4)
+            part_my = part_base_block + Int64(k_split) * Int64(
+                self.m_rows * 128
+            ) * Int64(4)
             m = warp
             while m < Int32(self.m_rows):
-                v0 = Float32(0.0); v1 = Float32(0.0); v2 = Float32(0.0); v3 = Float32(0.0)
+                v0 = Float32(0.0)
+                v1 = Float32(0.0)
+                v2 = Float32(0.0)
+                v3 = Float32(0.0)
                 c0 = lane * Int32(4)
                 for w in cutlass.range_constexpr(self.warps_k):
-                    rbase = smem_union_base + Int32(w) * red_warp_stride + (m * Int32(128) + c0) * Int32(4)
+                    rbase = (
+                        smem_union_base
+                        + Int32(w) * red_warp_stride
+                        + (m * Int32(128) + c0) * Int32(4)
+                    )
                     v0 = v0 + ld_shared_f32(rbase + Int32(0))
                     v1 = v1 + ld_shared_f32(rbase + Int32(4))
                     v2 = v2 + ld_shared_f32(rbase + Int32(8))
                     v3 = v3 + ld_shared_f32(rbase + Int32(12))
-                st_global_v4_f32(part_my + (Int64(m) * Int64(128) + Int64(c0)) * Int64(4), v0, v1, v2, v3)
+                st_global_v4_f32(
+                    part_my + (Int64(m) * Int64(128) + Int64(c0)) * Int64(4),
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                )
                 m = m + Int32(self.warps_k)
 
             cute.arch.sync_threads()
@@ -546,19 +604,42 @@ class TrellisMul1FusedSmallMKernel:
 
                 m = warp
                 while m < Int32(self.m_rows):
-                    v0 = Float32(0.0); v1 = Float32(0.0); v2 = Float32(0.0); v3 = Float32(0.0)
+                    v0 = Float32(0.0)
+                    v1 = Float32(0.0)
+                    v2 = Float32(0.0)
+                    v3 = Float32(0.0)
                     c0 = lane * Int32(4)
                     for ks in cutlass.range_constexpr(self.split_k):
-                        paddr = part_base_block + (Int64(ks) * Int64(self.m_rows * 128) + Int64(m) * Int64(128) + Int64(c0)) * Int64(4)
+                        paddr = part_base_block + (
+                            Int64(ks) * Int64(self.m_rows * 128)
+                            + Int64(m) * Int64(128)
+                            + Int64(c0)
+                        ) * Int64(4)
                         q0, q1, q2, q3 = ld_global_v4_f32(paddr)
-                        v0 = v0 + q0; v1 = v1 + q1; v2 = v2 + q2; v3 = v3 + q3
+                        v0 = v0 + q0
+                        v1 = v1 + q1
+                        v2 = v2 + q2
+                        v3 = v3 + q3
                     b_0, b_1, b_2, b_3 = _wht128_warp(v0, v1, v2, v3, lane)
-                    b_0 = b_0 * s0; b_1 = b_1 * s1; b_2 = b_2 * s2_v; b_3 = b_3 * s3
-                    out_addr = out_ptr + (Int64(m) * Int64(self.size_n) + Int64(col_base)) * Int64(2)
+                    b_0 = b_0 * s0
+                    b_1 = b_1 * s1
+                    b_2 = b_2 * s2_v
+                    b_3 = b_3 * s3
+                    out_addr = out_ptr + (
+                        Int64(m) * Int64(self.size_n) + Int64(col_base)
+                    ) * Int64(2)
                     if cutlass.const_expr(self.out_is_bf16):
-                        st_global_v2_u32(out_addr, pack_f32x2_to_bfloat2(b_0, b_1), pack_f32x2_to_bfloat2(b_2, b_3))
+                        st_global_v2_u32(
+                            out_addr,
+                            pack_f32x2_to_bfloat2(b_0, b_1),
+                            pack_f32x2_to_bfloat2(b_2, b_3),
+                        )
                     else:
-                        st_global_v2_u32(out_addr, pack_f32x2_to_half2(b_0, b_1), pack_f32x2_to_half2(b_2, b_3))
+                        st_global_v2_u32(
+                            out_addr,
+                            pack_f32x2_to_half2(b_0, b_1),
+                            pack_f32x2_to_half2(b_2, b_3),
+                        )
                     m = m + Int32(self.warps_k)
 
 
@@ -576,7 +657,11 @@ def compile_small_m_gemv(
     """Compile and cache one fused small-M EXL3 MUL1 GEMV specialization."""
     canonical_bits = normalize_trellis_bits(bits)
     warps_k, split_k = select_small_m_config(
-        m_rows=m_rows, size_k=size_k, size_n=size_n, bits=canonical_bits, sm_count=sm_count
+        m_rows=m_rows,
+        size_k=size_k,
+        size_n=size_n,
+        bits=canonical_bits,
+        sm_count=sm_count,
     )
     in_is_bf16 = in_dtype_name == "bfloat16"
     out_is_bf16 = out_dtype_name == "bfloat16"
@@ -652,8 +737,12 @@ def run_small_m_gemv(
         )
     in_dt = BFloat16 if x.dtype == torch.bfloat16 else Float16
     p_x = make_ptr(in_dt, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
-    p_suh = make_ptr(Float16, weight.suh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
-    p_svh = make_ptr(Float16, weight.svh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
+    p_suh = make_ptr(
+        Float16, weight.suh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
+    )
+    p_svh = make_ptr(
+        Float16, weight.svh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
+    )
     run_compiled(
         compiled,
         (

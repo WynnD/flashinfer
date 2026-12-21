@@ -32,6 +32,7 @@ def _memoize_hadamard(fn):
             val = fn(*args)
             _HADAMARD_CACHE[key] = val
         return val
+
     wrapper.__name__ = fn.__name__
     return wrapper
 
@@ -182,10 +183,14 @@ class Hadamard128Kernel:
         scale: Float32,
         stream: cuda.CUstream,
     ):
-        grid_x = (num_chunks + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
+        grid_x = (num_chunks + Int32(self.warps_per_cta - 1)) // Int32(
+            self.warps_per_cta
+        )
         self.kernel(
             inp, out, pre_scale, post_scale, num_chunks, chunks_per_row, scale
-        ).launch(grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream)
+        ).launch(
+            grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -244,7 +249,14 @@ def _compile_hadamard_128(
     out_dt = dtype_map[out_dtype_name]
     sc_dt = dtype_map[scale_dtype_name]
     entry = Hadamard128Kernel(in_dt, out_dt, sc_dt, has_pre, has_post)
-    cache_key = (in_dtype_name, out_dtype_name, scale_dtype_name, has_pre, has_post, device_index)
+    cache_key = (
+        in_dtype_name,
+        out_dtype_name,
+        scale_dtype_name,
+        has_pre,
+        has_post,
+        device_index,
+    )
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=cache_key)
     with torch.cuda.device(device_index):
         return compile_cute(
@@ -274,17 +286,28 @@ def had_r_128(
 ) -> None:
     """Apply orthonormal 128-point Walsh-Hadamard transform with optional pre/post scale vectors."""
     if inp.ndim < 1 or inp.shape[-1] % 128 != 0:
-        raise ValueError(f"had_r_128 requires last dim divisible by 128, got {tuple(inp.shape)}")
+        raise ValueError(
+            f"had_r_128 requires last dim divisible by 128, got {tuple(inp.shape)}"
+        )
     if not inp.is_contiguous() or not out.is_contiguous():
         raise ValueError("had_r_128 requires contiguous input and output tensors")
     if inp.numel() == 0:
         return
     in_name = "float16" if inp.dtype == torch.float16 else "bfloat16"
     out_name = "float16" if out.dtype == torch.float16 else "bfloat16"
-    ref_scale = pre_scale if pre_scale is not None else (post_scale if post_scale is not None else inp)
+    ref_scale = (
+        pre_scale
+        if pre_scale is not None
+        else (post_scale if post_scale is not None else inp)
+    )
     sc_name = "float16" if ref_scale.dtype == torch.float16 else "bfloat16"
     compiled = _compile_hadamard_128(
-        in_name, out_name, sc_name, pre_scale is not None, post_scale is not None, inp.device.index
+        in_name,
+        out_name,
+        sc_name,
+        pre_scale is not None,
+        post_scale is not None,
+        inp.device.index,
     )
     num_chunks = inp.numel() // 128
     chunks_per_row = inp.shape[-1] // 128
@@ -329,7 +352,9 @@ class Hadamard128ExpertPreKernel:
         stream: cuda.CUstream,
     ):
         total_chunks = num_tokens * Int32(self.top_k) * chunks_per_row
-        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
+        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(
+            self.warps_per_cta
+        )
         self.kernel(inp, out, suh, topk_ids, total_chunks, chunks_per_row).launch(
             grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
         )
@@ -360,8 +385,12 @@ class Hadamard128ExpertPreKernel:
             if expert < Int32(0):
                 st_global_v2_u32(out_addr, Uint32(0), Uint32(0))
             else:
-                v0, v1, v2, v3 = _load4_f32(inp + Int64(tok) * width_bytes + col_bytes, self.in_is_bf16)
-                s0, s1, s2, s3 = _load4_f32(suh + Int64(expert) * width_bytes + col_bytes, False)
+                v0, v1, v2, v3 = _load4_f32(
+                    inp + Int64(tok) * width_bytes + col_bytes, self.in_is_bf16
+                )
+                s0, s1, s2, s3 = _load4_f32(
+                    suh + Int64(expert) * width_bytes + col_bytes, False
+                )
                 b0, b1, b2, b3 = _wht128_body(v0 * s0, v1 * s1, v2 * s2, v3 * s3, lane)
                 f = Float32(_INV_SQRT_128)
                 _store4_f32(out_addr, b0 * f, b1 * f, b2 * f, b3 * f, False)
@@ -388,10 +417,22 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
         stream: cuda.CUstream,
     ):
         total_chunks = num_flat_rows * chunks_per_row
-        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
+        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(
+            self.warps_per_cta
+        )
         self.kernel(
-            inp, out, w1_svh, w2_suh, topk_ids, total_chunks, chunks_per_row, clamp_scale, inv_clamp_scale
-        ).launch(grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream)
+            inp,
+            out,
+            w1_svh,
+            w2_suh,
+            topk_ids,
+            total_chunks,
+            chunks_per_row,
+            clamp_scale,
+            inv_clamp_scale,
+        ).launch(
+            grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -466,10 +507,14 @@ class Hadamard128ExpertPostReduceKernel:
         stream: cuda.CUstream,
     ):
         total_chunks = num_tokens * chunks_per_row
-        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(self.warps_per_cta)
+        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(
+            self.warps_per_cta
+        )
         self.kernel(
             inp, out, w2_svh, topk_ids, topk_weights, total_chunks, chunks_per_row
-        ).launch(grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream)
+        ).launch(
+            grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -502,14 +547,25 @@ class Hadamard128ExpertPostReduceKernel:
                 expert = Int32(topk_ids[flat_row])
                 if expert >= Int32(0):
                     w_val = Float32(topk_weights[flat_row]) * f
-                    v0, v1, v2, v3 = _load4_f32(inp + Int64(flat_row) * width_bytes + col_bytes, False)
+                    v0, v1, v2, v3 = _load4_f32(
+                        inp + Int64(flat_row) * width_bytes + col_bytes, False
+                    )
                     b0, b1, b2, b3 = _wht128_body(v0, v1, v2, v3, lane)
-                    s0, s1, s2, s3 = _load4_f32(w2_svh + Int64(expert) * width_bytes + col_bytes, False)
+                    s0, s1, s2, s3 = _load4_f32(
+                        w2_svh + Int64(expert) * width_bytes + col_bytes, False
+                    )
                     acc0 = acc0 + b0 * s0 * w_val
                     acc1 = acc1 + b1 * s1 * w_val
                     acc2 = acc2 + b2 * s2 * w_val
                     acc3 = acc3 + b3 * s3 * w_val
-            _store4_f32(out + Int64(tok) * width_bytes + col_bytes, acc0, acc1, acc2, acc3, self.out_is_bf16)
+            _store4_f32(
+                out + Int64(tok) * width_bytes + col_bytes,
+                acc0,
+                acc1,
+                acc2,
+                acc3,
+                self.out_is_bf16,
+            )
 
 
 @_memoize_hadamard
@@ -528,7 +584,9 @@ def _compile_expert_pre(in_dtype_name: str, top_k: int, device_index: int):
             Int32(1),
             Int32(1),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("lib.hadamard_128_expert_pre", 2, (in_dtype_name, top_k)),
+            compile_spec=KernelCompileSpec.from_key(
+                "lib.hadamard_128_expert_pre", 2, (in_dtype_name, top_k)
+            ),
         )
 
 
@@ -550,7 +608,9 @@ def _compile_expert_bridge(device_index: int):
             Float32(16.0),
             Float32(1.0 / 16.0),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("lib.hadamard_128_expert_bridge", 2, ()),
+            compile_spec=KernelCompileSpec.from_key(
+                "lib.hadamard_128_expert_bridge", 2, ()
+            ),
         )
 
 
@@ -571,7 +631,9 @@ def _compile_expert_post_reduce(out_dtype_name: str, top_k: int, device_index: i
             Int32(1),
             Int32(1),
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("lib.hadamard_128_expert_post_reduce", 2, (out_dtype_name, top_k)),
+            compile_spec=KernelCompileSpec.from_key(
+                "lib.hadamard_128_expert_post_reduce", 2, (out_dtype_name, top_k)
+            ),
         )
 
 
@@ -590,7 +652,9 @@ def had_r_128_expert_pre(
             Int64(inp.data_ptr()),
             Int64(out.data_ptr()),
             Int64(suh.data_ptr()),
-            make_ptr(Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(
+                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
             Int32(inp.shape[0]),
             Int32(inp.shape[1] // 128),
             current_cuda_stream(),
@@ -615,7 +679,9 @@ def had_r_128_expert_clamped_relu2_bridge(
             Int64(out.data_ptr()),
             Int64(w1_svh.data_ptr()),
             Int64(w2_suh.data_ptr()),
-            make_ptr(Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(
+                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
             Int32(inp.shape[0]),
             Int32(inp.shape[1] // 128),
             Float32(cs),
@@ -641,8 +707,15 @@ def had_r_128_expert_post_reduce(
             Int64(inp.data_ptr()),
             Int64(out.data_ptr()),
             Int64(w2_svh.data_ptr()),
-            make_ptr(Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(Float32, topk_weights.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(
+                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(
+                Float32,
+                topk_weights.data_ptr(),
+                cute.AddressSpace.gmem,
+                assumed_align=4,
+            ),
             Int32(out.shape[0]),
             Int32(out.shape[1] // 128),
             current_cuda_stream(),
