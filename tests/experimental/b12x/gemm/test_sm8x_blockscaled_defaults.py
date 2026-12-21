@@ -37,6 +37,7 @@ def _query(
     activation_mode: str = "auto",
     activation_scale_available: bool = False,
     autotune_effort: str = "default",
+    source_activation: str = "identity",
 ) -> BlockscaledQuery:
     return BlockscaledQuery(
         recipe=recipe,
@@ -47,6 +48,7 @@ def _query(
         activation_mode=activation_mode,
         activation_scale_available=activation_scale_available,
         autotune_effort=autotune_effort,
+        source_activation=source_activation,
     )
 
 
@@ -140,3 +142,24 @@ def test_non_sm8x_rejects_sm8x_gemm_and_keeps_contract(device, recipe):
     cfg = TUNING.default_config(query, device)
     assert cfg.a16_backend != "sm8x_gemm"
     assert TUNING.candidate_contract_version == 85
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("recipe", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("device", [SM80, SM86, SM89], ids=["sm80", "sm86", "sm89"])
+def test_sm8x_swiglu_bf16_large_m_uses_sm8x_gemm(
+    recipe: str, device: DeviceIdentity
+) -> None:
+    """SM8x routes M>32 swiglu_bf16 projections through sm8x_gemm with activation staging."""
+    q = _query(
+        recipe=recipe,
+        num_tokens=256,
+        out_features=1024,
+        in_features=2048,
+        source_activation="swiglu_bf16",
+    )
+    cfg = TUNING.default_config(q, device)
+    assert cfg.mode == "a16"
+    assert cfg.a16_backend == "sm8x_gemm"
+    TUNING.validate_config(q, cfg, device)
+    assert cfg in [c for _, c in TUNING.choices(q, device)]

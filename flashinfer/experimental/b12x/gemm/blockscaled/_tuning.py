@@ -875,7 +875,7 @@ def sm8x_gemm_eligible(query, device) -> bool:
         not _is_sm8x_device(device)
         or query.recipe not in ("q8_0", "mxfp4", "nvfp4", "mxfp8")
         or query.activation_mode not in ("auto", "a16")
-        or query.source_activation != "identity"
+        or query.source_activation not in ("identity", "swiglu_bf16")
         or not query.source_contiguous
         or not query.source_aligned
         or query.in_features != query.padded_in_features
@@ -889,7 +889,7 @@ def sm8x_gemm_eligible(query, device) -> bool:
     if query.workspace_nbytes is not None:
         from ._sm8x_int8_gemm import sm8x_gemm_workspace_bytes
 
-        needed = sm8x_gemm_workspace_bytes(
+        needed = _tc_gemv_activation_staging_bytes(query) + sm8x_gemm_workspace_bytes(
             query.recipe, query.num_tokens, query.padded_in_features
         )
         if query.workspace_nbytes < needed:
