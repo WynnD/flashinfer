@@ -265,7 +265,7 @@ def test_non_sm121_defaults_preserved(non_sm121, out_features, rows):
     q = query(max_rows=rows, in_features=4096, out_features=out_features, bits=4)
     default = TUNING.default_config(q, non_sm121)
     assert (default.block_rows, default.tile_k, default.tile_n) == (64, 64, 256)
-    assert TUNING.candidate_contract_version == 5
+    assert TUNING.candidate_contract_version == 6
 
 
 SM89_DEVICE = DeviceIdentity("nvidia", (8, 9), 128, "SM89")
