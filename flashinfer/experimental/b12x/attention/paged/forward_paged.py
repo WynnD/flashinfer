@@ -14,6 +14,7 @@ from typing import Type
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from b12x._lib.utils.pdl import supports_pdl
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.core import make_swizzle
 from cutlass.cute.nvgpu import cpasync, warpgroup
@@ -10386,7 +10387,7 @@ class PagedFp8ExtendRawForwardKernel:
             # Q64/D128 aliases its expanded BF16 tile over dead Q storage and
             # remains a two-CTA pipeline.
             min_blocks_per_mp=(1 if self.use_q48_long_form else 2),
-            use_pdl=self.use_q64_laguna_verifier,
+            use_pdl=(self.use_q64_laguna_verifier and supports_pdl()),
             stream=stream,
         )
 
@@ -10429,7 +10430,7 @@ class PagedFp8ExtendRawForwardKernel:
         math_warp_active = (
             warp_q_idx < Int32(3) if const_expr(self.use_q64_laguna_verifier) else True
         )
-        if const_expr(self.use_q64_laguna_verifier):
+        if const_expr(self.use_q64_laguna_verifier and supports_pdl()):
             cute.arch.griddepcontrol_wait()
             # Each verifier request owns a fixed split grid.  Derive the
             # useful split count and balanced chunk directly from the live
@@ -10485,7 +10486,8 @@ class PagedFp8ExtendRawForwardKernel:
                         -Float32.inf,
                     )
                 cute.arch.sync_threads()
-                cute.arch.griddepcontrol_launch_dependents()
+                if const_expr(supports_pdl()):
+                    cute.arch.griddepcontrol_launch_dependents()
                 _exit_thread()
             safe_live_chunks = cutlass.select_(
                 live_chunks_kv > Int32(0), live_chunks_kv, Int32(1)
@@ -11587,4 +11589,5 @@ class PagedFp8ExtendRawForwardKernel:
                 store_chunk_linear_idx += self.num_threads
         if const_expr(self.use_q64_laguna_verifier):
             cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
+            if const_expr(supports_pdl()):
+                cute.arch.griddepcontrol_launch_dependents()

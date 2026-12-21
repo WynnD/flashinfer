@@ -6,6 +6,27 @@ import triton
 import triton.language as tl
 
 
+
+@triton.jit
+def _f32_to_e4m3fn_u8(x):
+    """Exact IEEE FP32 (clamped to [-448, 448]) -> FP8 E4M3FN uint8 with round-to-nearest-even."""
+    x = tl.minimum(tl.maximum(x, -448.0), 448.0)
+    bits = x.to(tl.int32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    abs_bits = bits & 0x7FFFFFFF
+    abs_f = abs_bits.to(tl.float32, bitcast=True)
+    # Subnormal (< 2^-6): exact RNE via magic FP32 addend 1.5 * 2^23 = 12582912.0 (0x4B400000)
+    sub_rounded = (abs_f * 512.0 + 12582912.0).to(tl.int32, bitcast=True) - 0x4B400000
+    # Normal (>= 2^-6): RNE dropping low 20 mantissa bits
+    lsb = (abs_bits >> 20) & 1
+    rounded = abs_bits + 0x0007FFFF + lsb
+    e4 = ((rounded >> 23) & 0xFF) - 120
+    m3 = (rounded >> 20) & 7
+    nrm_val = tl.minimum((e4 << 3) | m3, 0x7E)
+    mag = tl.where(abs_bits < 0x3C800000, sub_rounded, nrm_val)
+    return (sign | mag).to(tl.uint8)
+
+
 @triton.jit
 def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
     x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
@@ -41,6 +62,7 @@ def _fwht_quant_kernel(
     SCALE_WEIGHTS: tl.constexpr,
     WEIGHT_NORM: tl.constexpr,
     HADAMARD: tl.constexpr = True,
+    STORE_U8: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     row = pid * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -66,11 +88,18 @@ def _fwht_quant_kernel(
     absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
     scale = tl.exp2(tl.ceil(tl.log2(absmax / FP8_MAX)))
     quantized = tl.minimum(tl.maximum(x / scale[:, None], -FP8_MAX), FP8_MAX)
-    tl.store(
-        q_out + row[:, None] * HEAD_DIM + dim[None, :],
-        quantized,
-        mask=row_mask[:, None],
-    )
+    if STORE_U8:
+        tl.store(
+            q_out + row[:, None] * HEAD_DIM + dim[None, :],
+            _f32_to_e4m3fn_u8(quantized),
+            mask=row_mask[:, None],
+        )
+    else:
+        tl.store(
+            q_out + row[:, None] * HEAD_DIM + dim[None, :],
+            quantized,
+            mask=row_mask[:, None],
+        )
     tl.store(scale_out + row, scale, mask=row_mask)
     if SCALE_WEIGHTS:
         weight = tl.load(weights + row, mask=row_mask, other=0.0).to(tl.float32)
@@ -94,6 +123,7 @@ def _write_pool(
     FP8_MAX: tl.constexpr,
     HADAMARD: tl.constexpr = True,
     POWER_OF_TWO_SCALE: tl.constexpr = True,
+    STORE_U8: tl.constexpr = False,
 ):
     x = x.to(tl.bfloat16).to(tl.float32)
     if HADAMARD:
@@ -112,7 +142,10 @@ def _write_pool(
     page_bytes = page * page_stride_bytes.to(tl.int64)
     k_offsets = page_bytes + offset * HEAD_DIM + dim.to(tl.int64)
     scale_byte_offset = page_bytes + PAGE_SIZE * HEAD_DIM + offset * 4
-    tl.store(cache_fp8 + k_offsets, quantized, mask=dim_mask & write_mask)
+    if STORE_U8:
+        tl.store(cache_fp8 + k_offsets, _f32_to_e4m3fn_u8(quantized), mask=dim_mask & write_mask)
+    else:
+        tl.store(cache_fp8 + k_offsets, quantized, mask=dim_mask & write_mask)
     tl.store(cache_fp32 + scale_byte_offset // 4, scale, mask=write_mask)
 
 

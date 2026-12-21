@@ -188,8 +188,15 @@ def _torch_eligible(query):
     )
 
 
-def _prefill_eligible(query):
+def _device_supports_tma(device) -> bool:
+    cap = _device_compute_capability(device)
+    return cap is None or cap[0] >= 9
+
+
+def _prefill_eligible(query, device=None):
     return (
+        _device_supports_tma(device)
+        and
         query.bias_dtype is None
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features % 64 == 0
@@ -455,12 +462,12 @@ def _small_n_excludes_torch(query, weight_bytes: int, sm_count: int | None) -> b
     )
 
 
-def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
+def _wide_lm_head_excludes_torch(query, sm_count: int | None, device=None) -> bool:
     """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (SM120 >=128 SMs)."""
     return (
         sm_count is not None
         and sm_count >= 128
-        and _prefill_eligible(query)
+        and _prefill_eligible(query, device)
         and _prefill_tile_fits_grid_y(query.out_features, None)
         and query.out_features >= 32768
         and 17 <= query.max_rows <= 64
@@ -474,7 +481,7 @@ def default_config(query, device):
     k5120_router = query.in_features == 5120 and query.out_features in (32, 384, 512)
     weight_bytes = _weight_bytes(query)
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes, sm_count)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count, device)
     small_m_tc_bounds = (
         weight_bytes <= (128 << 20)
         if (sm_count is not None and sm_count >= 128)
@@ -815,7 +822,7 @@ def validate_config(query, config, device):
         return
     if config.backend == "torch" and _torch_eligible(query):
         return
-    if config.backend == "prefill" and _prefill_eligible(query):
+    if config.backend == "prefill" and _prefill_eligible(query, device):
         if (
             config.prefill_evict_b is not None
             and type(config.prefill_evict_b) is not bool
@@ -867,7 +874,7 @@ def _parameters(query, device):
         for tile in candidate_prefill_tiles
         if _prefill_tile_fits_grid_y(query.out_features, tile)
     )
-    if _prefill_eligible(query) and prefill_tiles:
+    if _prefill_eligible(query, device) and prefill_tiles:
         backends.append("prefill")
     if _torch_eligible(query):
         backends.append("torch")
@@ -940,7 +947,7 @@ def _parameters(query, device):
     )
 
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes, sm_count)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count, device)
     small_m_tc_bounds = (
         weight_bytes <= (128 << 20)
         if (sm_count is not None and sm_count >= 128)

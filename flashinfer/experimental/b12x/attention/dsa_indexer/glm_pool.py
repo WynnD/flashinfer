@@ -63,8 +63,9 @@ def _meta(query):
 @program_cache(scope="preparation")
 def compile_pool(payload, ordinal):
     query = PoolQuery(**dict(payload))
+    store_u8 = torch.cuda.get_device_capability(ordinal) < (8, 9)
     bf16 = _Pointer(torch.bfloat16)
-    fp8 = _Pointer(torch.float8_e4m3fn)
+    fp8 = _Pointer(torch.uint8 if store_u8 else torch.float8_e4m3fn)
     fp32 = _Pointer(torch.float32)
     i32, i64 = _Pointer(torch.int32), _Pointer(torch.int64)
     with torch.cuda.device(ordinal):
@@ -82,6 +83,7 @@ def compile_pool(payload, ordinal):
                     True,
                     1 / 64,
                     query.hadamard,
+                    store_u8,
                     num_warps=1,
                     grid=(triton.cdiv(query.rows, 4),),
                 ),
@@ -225,9 +227,10 @@ class _State:
         _validate_quant(source, output, scales, weights)
         if self.query.mode != "quantize" or source.shape[0] != self.query.rows:
             raise ValueError("GLM query shape differs from preparation")
+        store_u8 = torch.cuda.get_device_capability(output.device) < (8, 9)
         self.programs[0][(triton.cdiv(self.query.rows, 4), 1, 1)](
             source,
-            output,
+            output.view(torch.uint8) if store_u8 else output,
             scales,
             weights,
             self.query.rows,
@@ -237,6 +240,7 @@ class _State:
             True,
             1 / 64,
             self.query.hadamard,
+            store_u8,
         )
 
     def update(

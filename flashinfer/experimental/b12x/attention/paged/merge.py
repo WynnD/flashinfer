@@ -20,6 +20,7 @@ from typing import Type
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from b12x._lib.utils.pdl import supports_pdl
 import torch
 from cutlass._mlir.dialects import llvm
 
@@ -679,7 +680,7 @@ class PagedPersistentMergeKernel:
                 else (self.persistent_ctas, 1, 1)
             ),
             block=[self.bdx, self.bdy, 1],
-            use_pdl=self.analytic_laguna_verify_graph,
+            use_pdl=(self.analytic_laguna_verify_graph and supports_pdl()),
             stream=stream,
         )
 
@@ -737,7 +738,8 @@ class PagedPersistentMergeKernel:
             s_lse = storage.sLSE.get_tensor(cute.make_layout((self.bdy,), stride=(1,)))
 
         if const_expr(not self.direct_grid):
-            cute.arch.griddepcontrol_wait()
+            if const_expr(supports_pdl()):
+                cute.arch.griddepcontrol_wait()
 
         total_rows = (
             mTotalRowsPtr[0]
@@ -1100,7 +1102,8 @@ class PagedPersistentMergeKernel:
             else:
                 work_linear_idx += num_ctas
 
-        cute.arch.griddepcontrol_launch_dependents()
+        if const_expr(supports_pdl()):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class LagunaVerifierMergeKernel:
@@ -1194,7 +1197,7 @@ class LagunaVerifierMergeKernel:
         ).launch(
             grid=(self.persistent_ctas, 1, 1),
             block=[self.bdx, self.bdy, 1],
-            use_pdl=True,
+            use_pdl=supports_pdl(),
             stream=stream,
         )
 
@@ -1236,7 +1239,8 @@ class LagunaVerifierMergeKernel:
             s_stage_lse.iterator,
             cute.make_layout((self.bdy,), stride=(1,)),
         )
-        cute.arch.griddepcontrol_wait()
+        if const_expr(supports_pdl()):
+            cute.arch.griddepcontrol_wait()
 
         live_stage_tiles = (mCacheSeqlens[request_idx] + Int32(63)) // Int32(64)
         live_chunk_cap = max_chunks_per_row
@@ -1449,4 +1453,5 @@ class LagunaVerifierMergeKernel:
                     _state_get_lse_base2(state_m, state_d),
                 )
 
-        cute.arch.griddepcontrol_launch_dependents()
+        if const_expr(supports_pdl()):
+            cute.arch.griddepcontrol_launch_dependents()

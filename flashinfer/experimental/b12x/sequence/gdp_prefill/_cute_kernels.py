@@ -49,7 +49,7 @@ from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, supports_pdl
 from b12x._lib.utils.pointers import make_ptr
 
 from ._tuning import CHUNK_TOKENS, KEY_HEAD_DIM, RecordLayout, VALUE_HEAD_DIM
@@ -109,7 +109,7 @@ def _cp_async_mbarrier_arrive_noinc(mbar_addr: Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [Int32(mbar_addr).ir_value(loc=loc, ip=ip)],
-        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
+        "cp.async.mbarrier.arrive.noinc.shared.b64 [$0];",
         "r",
         has_side_effects=True,
         is_align_stack=False,
@@ -117,6 +117,70 @@ def _cp_async_mbarrier_arrive_noinc(mbar_addr: Int32, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    """Commit and wait for all prior cp.async transfers of this thread."""
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.commit_group; cp.async.wait_all;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+@dsl_user_op
+def _mbarrier_init_sm80(mbar_addr: Int32, count: Int32, *, loc=None, ip=None):
+    """SM80+ mbarrier.init.shared.b64."""
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_addr).ir_value(loc=loc, ip=ip), Int32(count).ir_value(loc=loc, ip=ip)],
+        "mbarrier.init.shared.b64 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mbarrier_arrive_sm80(mbar_addr: Int32, *, loc=None, ip=None):
+    """SM80+ mbarrier.arrive.shared.b64."""
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_addr).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 state; mbarrier.arrive.shared.b64 state, [$0]; }",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mbarrier_try_wait_sm80(mbar_addr: Int32, phase: Int32, *, loc=None, ip=None) -> Int32:
+    """SM80+ mbarrier.try_wait.parity.shared.b64 returning 1 when complete, 0 otherwise."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [Int32(mbar_addr).ir_value(loc=loc, ip=ip), Int32(phase).ir_value(loc=loc, ip=ip)],
+        "{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [$1], $2; selp.s32 $0, 1, 0, p; }",
+        "=r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
 
 
 @dsl_user_op
@@ -1357,22 +1421,41 @@ class _RecurrenceKernel:
                         val = BFloat16(v[elem])
                     _st_shared_bf16(dst + Int32(e * 2), val)
             cute.arch.sync_warp()
-            cute.arch.mbarrier_arrive(full_bar_ptr)
+            if cutlass.const_expr(supports_pdl()):
+                cute.arch.mbarrier_arrive(full_bar_ptr)
+            else:
+                _mbarrier_arrive_sm80(full_bar_u32)
 
-        if lane == Int32(0):
-            record = local_tile.to(Int64) * Int64(self.heads) + head.to(Int64)
-            record_base = record * Int64(self.rec.record_bytes)
-            cute.arch.fence_acq_rel_cta()
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                full_bar_ptr, Int32(self.rec.head_bytes)
-            )
-            cute.arch.fence_proxy("async.global")
-            cp_async_bulk_g2s_mbar(
-                stage_addr,
-                _pointer_address(ws, record_base),
-                Int32(self.rec.head_bytes),
-                full_bar_u32,
-            )
+        record = local_tile.to(Int64) * Int64(self.heads) + head.to(Int64)
+        record_base = record * Int64(self.rec.record_bytes)
+        if cutlass.const_expr(supports_pdl()):
+            if lane == Int32(0):
+                cute.arch.fence_acq_rel_cta()
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_bar_ptr, Int32(self.rec.head_bytes)
+                )
+                cute.arch.fence_proxy("async.global")
+                cp_async_bulk_g2s_mbar(
+                    stage_addr,
+                    _pointer_address(ws, record_base),
+                    Int32(self.rec.head_bytes),
+                    full_bar_u32,
+                )
+        else:
+            ws_chunks = self.rec.head_bytes // 16
+            ws_base_ptr = _pointer_address(ws, record_base)
+            for item in cutlass.range_constexpr((ws_chunks + 31) // 32):
+                ci = lane + Int32(item * 32)
+                if ci < Int32(ws_chunks):
+                    _cp_async_16_zfill(
+                        stage_addr + ci * Int32(16),
+                        ws_base_ptr + (ci * Int32(16)).to(Int64),
+                        Int32(16),
+                    )
+            _cp_async_wait_all()
+            cute.arch.sync_warp()
+            if lane == Int32(0):
+                _mbarrier_arrive_sm80(full_bar_u32)
 
     @cute.jit
     def __call__(
@@ -1534,9 +1617,14 @@ class _RecurrenceKernel:
         empty_bar = mbar.iterator + self.stages
         if thread == Int32(0):
             for stage_idx in cutlass.range_constexpr(self.stages):
-                cute.arch.mbarrier_init(full_bar + stage_idx, Int32(33))
-                cute.arch.mbarrier_init(empty_bar + stage_idx, Int32(self.mma_warps))
-        cute.arch.mbarrier_init_fence()
+                if cutlass.const_expr(supports_pdl()):
+                    cute.arch.mbarrier_init(full_bar + stage_idx, Int32(33))
+                    cute.arch.mbarrier_init(empty_bar + stage_idx, Int32(self.mma_warps))
+                else:
+                    _mbarrier_init_sm80(shared_ptr_to_u32(full_bar + stage_idx), Int32(33))
+                    _mbarrier_init_sm80(shared_ptr_to_u32(empty_bar + stage_idx), Int32(self.mma_warps))
+        if cutlass.const_expr(supports_pdl()):
+            cute.arch.mbarrier_init_fence()
         if rank >= Int32(0):
             entry = thread
             while entry < Int32(self.window_tiles + 1):
@@ -1587,7 +1675,11 @@ class _RecurrenceKernel:
                     stage = count % Int32(self.stages)
                     local_tile = s_band[step] + rank - window_begin
                     if lane == Int32(0):
-                        cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
+                        if cutlass.const_expr(supports_pdl()):
+                            cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
+                        else:
+                            while _mbarrier_try_wait_sm80(shared_ptr_to_u32(empty_bar + stage), prod_phase) == Int32(0):
+                                pass
                     cute.arch.sync_warp()
                     token_base = start + local * Int32(CHUNK_TOKENS)
                     rows_live = cutlass.min(Int32(CHUNK_TOKENS), end - token_base)
@@ -1680,7 +1772,11 @@ class _RecurrenceKernel:
                     token_base = start + local * Int32(CHUNK_TOKENS)
                     rows_live = cutlass.min(Int32(CHUNK_TOKENS), end - token_base)
                     self._refresh_shadow(acc, shadow)
-                    cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
+                    if cutlass.const_expr(supports_pdl()):
+                        cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
+                    else:
+                        while _mbarrier_try_wait_sm80(shared_ptr_to_u32(full_bar + stage), cons_phase) == Int32(0):
+                            pass
 
                     stage_addr = stage_base + stage * Int32(self.stage_bytes)
                     q_hat_addr = stage_addr + Int32(self.rec.q_hat)
@@ -1908,19 +2004,32 @@ class _RecurrenceKernel:
                             # Reuse group's block-0 V tile (already consumed in Phase A)
                             # to transpose and store output while overlapping with the
                             # final block's state update.
-                            out_tile_addr = (
-                                v_addr
-                                + group * Int32(512)
-                                + v_tok * Int32(32)
-                                + (matrix >> Int32(1)) * Int32(16)
-                            )
-                            _stmatrix_x4_trans(
-                                out_tile_addr,
-                                pack_f32x2_to_bfloat2(parts[0, 0], parts[0, 1]),
-                                pack_f32x2_to_bfloat2(parts[1, 0], parts[1, 1]),
-                                pack_f32x2_to_bfloat2(parts[0, 2], parts[0, 3]),
-                                pack_f32x2_to_bfloat2(parts[1, 2], parts[1, 3]),
-                            )
+                            if cutlass.const_expr(supports_pdl()):
+                                out_tile_addr = (
+                                    v_addr
+                                    + group * Int32(512)
+                                    + v_tok * Int32(32)
+                                    + (matrix >> Int32(1)) * Int32(16)
+                                )
+                                _stmatrix_x4_trans(
+                                    out_tile_addr,
+                                    pack_f32x2_to_bfloat2(parts[0, 0], parts[0, 1]),
+                                    pack_f32x2_to_bfloat2(parts[1, 0], parts[1, 1]),
+                                    pack_f32x2_to_bfloat2(parts[0, 2], parts[0, 3]),
+                                    pack_f32x2_to_bfloat2(parts[1, 2], parts[1, 3]),
+                                )
+                            else:
+                                sm80_base = v_addr + group * Int32(512)
+                                pair_r = (lane & Int32(3)) * Int32(2)
+                                col_g = lane >> Int32(2)
+                                _st_shared_bf16(sm80_base + pair_r * Int32(32) + col_g * Int32(2), BFloat16(parts[0, 0]))
+                                _st_shared_bf16(sm80_base + (pair_r + Int32(1)) * Int32(32) + col_g * Int32(2), BFloat16(parts[0, 1]))
+                                _st_shared_bf16(sm80_base + pair_r * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[0, 2]))
+                                _st_shared_bf16(sm80_base + (pair_r + Int32(1)) * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[0, 3]))
+                                _st_shared_bf16(sm80_base + (pair_r + Int32(8)) * Int32(32) + col_g * Int32(2), BFloat16(parts[1, 0]))
+                                _st_shared_bf16(sm80_base + (pair_r + Int32(9)) * Int32(32) + col_g * Int32(2), BFloat16(parts[1, 1]))
+                                _st_shared_bf16(sm80_base + (pair_r + Int32(8)) * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[1, 2]))
+                                _st_shared_bf16(sm80_base + (pair_r + Int32(9)) * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[1, 3]))
                             cute.arch.sync_warp()
                             store_row = lane >> Int32(1)
                             store_chunk = group * Int32(2) + (lane & Int32(1))
@@ -2016,10 +2125,14 @@ class _RecurrenceKernel:
                             )
 
                     # Fence generic SMEM reads before releasing stage to producer.
-                    cute.arch.fence_view_async_shared()
+                    if cutlass.const_expr(supports_pdl()):
+                        cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     if lane == Int32(0):
-                        cute.arch.mbarrier_arrive(empty_bar + stage)
+                        if cutlass.const_expr(supports_pdl()):
+                            cute.arch.mbarrier_arrive(empty_bar + stage)
+                        else:
+                            _mbarrier_arrive_sm80(shared_ptr_to_u32(empty_bar + stage))
                     if stage == Int32(self.stages - 1):
                         cons_phase = cons_phase ^ Int32(1)
                     count += Int32(1)

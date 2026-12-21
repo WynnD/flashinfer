@@ -16,6 +16,7 @@ from threading import RLock
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from b12x._lib.utils.pdl import supports_pdl
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
 from cutlass import (
@@ -2002,7 +2003,7 @@ class _SelectedPositionPagedForwardKernel:
         )
         tiled_mma_qk = self._tiled_mma_qk()
         tiled_mma_pv = self._tiled_mma_pv()
-        self.kernel(
+        _launch = self.kernel(
             query,
             key_cache,
             value_cache,
@@ -2028,12 +2029,20 @@ class _SelectedPositionPagedForwardKernel:
             probability_layout,
             tiled_mma_qk,
             tiled_mma_pv,
-        ).launch(
-            grid=(rows, self.kv_heads, splits),
-            block=(self.threads, 1, 1),
-            cluster=(1, 1, 1),
-            stream=stream,
         )
+        if const_expr(supports_pdl()):
+            _launch.launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                cluster=(1, 1, 1),
+                stream=stream,
+            )
+        else:
+            _launch.launch(
+                grid=(rows, self.kv_heads, splits),
+                block=(self.threads, 1, 1),
+                stream=stream,
+            )
 
     @cute.jit
     def _mma_selected_tile(

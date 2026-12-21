@@ -268,7 +268,9 @@ class PagedKVWriteKernel:
                         dst_sf,
                     )
         cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
+        from b12x._lib.utils.pdl import supports_pdl
+        if cutlass.const_expr(supports_pdl()):
+            cute.arch.griddepcontrol_launch_dependents()
 
     def _load(self, src: Int64):
         """This thread's source vector: 8 BF16 values, or 16 for FP8 / NVFP4."""

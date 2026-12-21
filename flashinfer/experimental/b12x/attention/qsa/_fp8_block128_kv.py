@@ -29,6 +29,53 @@ _FP8_E4M3_MAX = 448.0
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 
 
+
+@triton.jit
+def _f32_to_e4m3fn_u8(val):
+    """Software FP32 -> FP8 E4M3FN (uint8) with round-to-nearest-even for SM80/SM86."""
+    x = val.to(tl.float32)
+    bits = x.to(tl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    abs_bits = bits & 0x7FFFFFFF
+    is_nan = abs_bits > 0x7F800000
+    clamped = tl.minimum(tl.abs(x), 448.0)
+    cbits = clamped.to(tl.uint32, bitcast=True)
+    exp = ((cbits >> 23) & 0xFF).to(tl.int32)
+    mant = cbits & 0x7FFFFF
+    # Normal E4M3FN: unbiased exp >= -6 -> fp32 exp >= 121
+    e_norm = exp - 120
+    # Round-to-nearest-even from 23-bit mantissa to 3-bit mantissa (shift 20)
+    mant_hi = mant >> 20
+    mant_rem = mant & 0xFFFFF
+    round_up = (mant_rem > 0x80000) | ((mant_rem == 0x80000) & ((mant_hi & 1) != 0))
+    m_norm = mant_hi + tl.where(round_up, 1, 0)
+    carry = m_norm >= 8
+    e_norm = e_norm + tl.where(carry, 1, 0)
+    m_norm = tl.where(carry, 0, m_norm)
+    norm_u8 = tl.minimum(((e_norm.to(tl.uint32) << 3) | m_norm), 0x7E)
+    # Subnormal E4M3FN: value = k * 2^-9, k in 0..7 -> scale by 2^9 = 512.0 and RNE
+    sub_scaled = clamped * 512.0
+    sub_floor = tl.floor(sub_scaled)
+    sub_frac = sub_scaled - sub_floor
+    sub_i = sub_floor.to(tl.uint32)
+    sub_up = (sub_frac > 0.5) | ((sub_frac == 0.5) & ((sub_i & 1) != 0))
+    sub_u8 = sub_i + tl.where(sub_up, 1, 0)
+    mag_u8 = tl.where(exp >= 121, norm_u8, sub_u8)
+    out = tl.where(is_nan, 0x7F, mag_u8) | sign
+    return out.to(tl.uint8)
+
+
+def _needs_software_fp8(device=None) -> bool:
+    from b12x._lib.compiler import _device_arch_key
+    ordinal = None
+    if isinstance(device, torch.device) and device.type == "cuda":
+        ordinal = device.index
+    arch_key = _device_arch_key(ordinal)
+    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
+        return arch_key[1] < (8, 9)
+    return False
+
+
 @triton.jit
 def _max_propagate_nan(a, b):
     return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
@@ -64,6 +111,7 @@ def _write_fp8_block128_kv_kernel(
     amax_floor,
     HEAD_DIM: tl.constexpr,
     GROUP: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1).to(tl.int64)
@@ -108,12 +156,16 @@ def _write_fp8_block128_kv_kernel(
         rounded = ((scale_bits + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
         scale = tl.where(scale == scale, rounded, scale)
         quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-        quant = tl.clamp(
+        scaled_x = tl.clamp(
             x * quant_scale, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
-        ).to(tl.float8e4nv)
+        )
+        if SOFTWARE_FP8:
+            quant_u8 = _f32_to_e4m3fn_u8(scaled_x)
+        else:
+            quant_u8 = scaled_x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
         tl.store(
             k_dst_base + group * GROUP + cols,
-            quant.to(tl.uint8, bitcast=True),
+            quant_u8,
         )
         tl.store(k_scale_base + group, scale)
 
@@ -147,17 +199,21 @@ def _write_fp8_block128_kv_kernel(
         rounded = ((scale_bits + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
         scale = tl.where(scale == scale, rounded, scale)
         quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-        quant = tl.clamp(
+        scaled_x = tl.clamp(
             x * quant_scale, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
-        ).to(tl.float8e4nv)
+        )
+        if SOFTWARE_FP8:
+            quant_u8 = _f32_to_e4m3fn_u8(scaled_x)
+        else:
+            quant_u8 = scaled_x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
         tl.store(
             v_dst_base + group * GROUP + cols,
-            quant.to(tl.uint8, bitcast=True),
+            quant_u8,
         )
         tl.store(v_scale_base + group, scale)
 
 
-register_native_triton_jit(_max_propagate_nan, _write_fp8_block128_kv_kernel)
+register_native_triton_jit(_f32_to_e4m3fn_u8, _max_propagate_nan, _write_fp8_block128_kv_kernel)
 
 
 def _kernel_args(
@@ -204,6 +260,7 @@ def _kernel_args(
     kwargs: dict[str, object] = {
         "HEAD_DIM": head_dim,
         "GROUP": _FP8_BLOCK128_GROUP,
+        "SOFTWARE_FP8": _needs_software_fp8(key.device),
         "num_warps": 1,
     }
     return grid, args, kwargs

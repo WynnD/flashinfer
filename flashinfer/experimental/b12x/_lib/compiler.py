@@ -1484,7 +1484,11 @@ def _effective_sm_cap(device_ordinal: int | None) -> int | None:
 
 def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | None:
     """Memoize compatible CUDA hardware, excluding physical identity and labels."""
-    index = None if device_ordinal is None else int(device_ordinal)
+    index = (
+        _OFFLINE_COMPILE_DEVICE_ORDINAL
+        if device_ordinal is None
+        else int(device_ordinal)
+    )
     key = None if index is None else _DEVICE_ARCH_KEYS.get(index)
     if key is None:
         try:

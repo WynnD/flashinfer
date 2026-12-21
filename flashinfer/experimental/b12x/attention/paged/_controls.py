@@ -84,6 +84,11 @@ def use_selected_forward_fp8(
     """Resolve the direct kernel choice at declaration or for an unprepared call."""
     if not fp8_kv or head_dim != 256 or q_heads // kv_heads > 16:
         return False
+    from b12x._lib.compiler import _device_arch_key
+    arch_key = _device_arch_key()
+    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
+        if arch_key[1] < (8, 9):
+            return False
     return (
         paged_control("B12X_SELECTED_FORWARD_FP8", "0") == "1"
         if enabled is None

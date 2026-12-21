@@ -967,6 +967,8 @@ def _resolve_indexer_paged_route(
         if device.type == "cuda":
             props = torch.cuda.get_device_properties(device)
             compute_capability = (int(props.major), int(props.minor))
+    if compute_capability is not None and compute_capability[0] < 9:
+        return INDEXER_PAGED_ROUTE_TILED, None
     from b12x.attention.dsa_indexer.fp8_grouped_decode import (
         validate_fp8_grouped_decode_eligibility,
     )
@@ -988,7 +990,9 @@ def _resolve_indexer_paged_route(
     ):
         return INDEXER_PAGED_ROUTE_GROUPED, None
     if route == INDEXER_PAGED_ROUTE_AUTO:
-        if bool(caps.shared_page_table) or str(caps.mode) == "prefill":
+        if compute_capability is not None and compute_capability < (9, 0):
+            route = INDEXER_PAGED_ROUTE_TILED
+        elif bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             from b12x.attention.dsa_indexer.fp8_prefill_fused import (
                 resolve_fp8_prefill_fused_auto,
             )
