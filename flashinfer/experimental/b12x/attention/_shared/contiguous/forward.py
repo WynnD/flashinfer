@@ -162,6 +162,19 @@ def warp_mma_gemm_rs(
         cute.gemm(tiled_mma, acc, tCrA[None, None, k], tCrB[None, None, k], acc)
 
 
+def _is_sm8x_target() -> bool:
+    """Return True when the active compile target is SM8x (Ampere/Ada, no TMA)."""
+    from b12x._lib.compiler import _device_arch_key
+
+    arch_key = _device_arch_key()
+    return (
+        arch_key is not None
+        and len(arch_key) >= 2
+        and isinstance(arch_key[1], tuple)
+        and arch_key[1][0] == 8
+    )
+
+
 class ContiguousAttentionForwardKernel:
     arch = 120
 
@@ -188,9 +201,11 @@ class ContiguousAttentionForwardKernel:
         math_phase: str = "flash",
     ):
         self.dtype = dtype
+        self.head_dim = int(head_dim)
         hdim_multiple_of = 16
         self.tile_hdim = int(math.ceil(head_dim / hdim_multiple_of) * hdim_multiple_of)
         head_dim_v = head_dim if head_dim_v is None else head_dim_v
+        self.head_dim_v = int(head_dim_v)
         self.same_hdim_kv = head_dim == head_dim_v
         self.tile_hdimv = int(
             math.ceil(head_dim_v / hdim_multiple_of) * hdim_multiple_of
@@ -200,7 +215,8 @@ class ContiguousAttentionForwardKernel:
         self.qhead_per_kvhead = qhead_per_kvhead
         self.is_causal = is_causal
         self.is_local = is_local
-        self.pack_gqa = pack_gqa
+        self._use_sm8x_cpasync = _is_sm8x_target()
+        self.pack_gqa = False if self._use_sm8x_cpasync else pack_gqa
         self.tile_m = tile_m
         self.tile_n = tile_n
         self.num_threads = num_threads
@@ -259,6 +275,29 @@ class ContiguousAttentionForwardKernel:
             raise TypeError("learnable sink tensor must be Float32")
         assert mQ_type == self.dtype
         assert mK_type == self.dtype
+
+    def _make_sm8x_tiled_copy(self, tile_rows: int, tile_width: int):
+        universal_copy_bits = 128
+        async_copy_elems = universal_copy_bits // self.dtype.width
+        atom_async_copy = cute.make_copy_atom(
+            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            self.dtype,
+            num_bits_per_copy=universal_copy_bits,
+        )
+        vec_cols = tile_width // async_copy_elems
+        t_cols = 1
+        while (t_cols * 2) <= 16 and vec_cols % (t_cols * 2) == 0:
+            t_cols *= 2
+        max_rows = self.num_mma_threads // t_cols
+        t_rows = 1
+        while (t_rows * 2) <= max_rows and tile_rows % (t_rows * 2) == 0:
+            t_rows *= 2
+        t_layout = cute.make_ordered_layout((t_rows, t_cols), order=(1, 0))
+        v_layout = cute.make_layout((1, async_copy_elems))
+        return (
+            cute.make_tiled_copy_tv(atom_async_copy, t_layout, v_layout),
+            t_rows * t_cols,
+        )
 
     def _setup_attributes(self):
         (
@@ -338,6 +377,16 @@ class ContiguousAttentionForwardKernel:
         self.gmem_tiled_copy_O = cute.make_tiled_copy_tv(
             atom_universal_copy, tO_layout, vO_layout
         )
+        if self._use_sm8x_cpasync:
+            self.sm8x_copy_Q, self.sm8x_copy_Q_threads = self._make_sm8x_tiled_copy(
+                self.tile_m, self.tile_hdim
+            )
+            self.sm8x_copy_K, self.sm8x_copy_K_threads = self._make_sm8x_tiled_copy(
+                self.tile_n, self.tile_hdim
+            )
+            self.sm8x_copy_V, self.sm8x_copy_V_threads = self._make_sm8x_tiled_copy(
+                self.tile_n, self.tile_hdimv
+            )
 
     @staticmethod
     def shared_storage_bytes(
@@ -694,23 +743,6 @@ class ContiguousAttentionForwardKernel:
                     mLSE, self.qhead_per_kvhead, nheads_kv, head_idx=1
                 )
 
-        gmem_tiled_copy_Q = cpasync.CopyBulkTensorTileG2SOp()
-        gmem_tiled_copy_KV = cpasync.CopyBulkTensorTileG2SOp()
-        gmem_tiled_copy_O = cpasync.CopyBulkTensorTileS2GOp()
-        sK_tma_layout = cute.select(self.sK_layout, mode=[0, 1])
-        sV_tma_layout = cute.select(self.sV_layout, mode=[0, 1])
-        self.tma_copy_bytes = {
-            "Q": cute.size_in_bytes(mQ.element_type, self.sQ_layout),
-            "K": cute.size_in_bytes(mK.element_type, sK_tma_layout),
-            "V": cute.size_in_bytes(mV.element_type, sV_tma_layout),
-        }
-
-        tma_atom_Q, tma_tensor_Q = cpasync.make_tiled_tma_atom(
-            gmem_tiled_copy_Q,
-            mQ,
-            self.sQ_layout,
-            (self.tile_m, self.tile_hdim),
-        )
         TileScheduler = (
             SingleTileVarlenScheduler
             if const_expr(mCuSeqlensQ is not None)
@@ -740,6 +772,65 @@ class ContiguousAttentionForwardKernel:
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
         softmax_scale_log2, softmax_scale = cute_ops.compute_softmax_scale_log2(
             softmax_scale
+        )
+
+        if const_expr(self._use_sm8x_cpasync):
+            self.kernel_sm8x(
+                mQ,
+                mK,
+                mV,
+                mO,
+                mLSE,
+                mCuSeqlensQ,
+                mCuSeqlensK,
+                mBlockIndices,
+                mBlockOffsets,
+                learnable_sink,
+                has_attention_sink_bias,
+                softmax_scale_log2,
+                softmax_scale,
+                window_size_left,
+                window_size_right,
+                self.sQ_layout,
+                self.sK_layout,
+                self.sV_layout,
+                self.sO_layout,
+                self.sm8x_copy_Q,
+                self.sm8x_copy_K,
+                self.sm8x_copy_V,
+                self.gmem_tiled_copy_O,
+                tiled_mma_qk,
+                tiled_mma_pv,
+                tile_sched_params,
+                TileScheduler,
+                SharedStorage,
+                logical_seqlen_q_static,
+                logical_seqlen_k_static,
+                aux_tensors,
+            ).launch(
+                grid=grid_dim,
+                block=[self.num_mma_threads, 1, 1],
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+            return
+
+        gmem_tiled_copy_Q = cpasync.CopyBulkTensorTileG2SOp()
+        gmem_tiled_copy_KV = cpasync.CopyBulkTensorTileG2SOp()
+        gmem_tiled_copy_O = cpasync.CopyBulkTensorTileS2GOp()
+        sK_tma_layout = cute.select(self.sK_layout, mode=[0, 1])
+        sV_tma_layout = cute.select(self.sV_layout, mode=[0, 1])
+        self.tma_copy_bytes = {
+            "Q": cute.size_in_bytes(mQ.element_type, self.sQ_layout),
+            "K": cute.size_in_bytes(mK.element_type, sK_tma_layout),
+            "V": cute.size_in_bytes(mV.element_type, sV_tma_layout),
+        }
+
+        tma_atom_Q, tma_tensor_Q = cpasync.make_tiled_tma_atom(
+            gmem_tiled_copy_Q,
+            mQ,
+            self.sQ_layout,
+            (self.tile_m, self.tile_hdim),
         )
         tma_atom_O, tma_tensor_O = None, None
         if const_expr(self.use_tma_O):
@@ -1566,5 +1657,642 @@ class ContiguousAttentionForwardKernel:
                 barrier_id=int(NamedBarrierFwd.PFull),
                 number_of_threads=self.num_threads,
             )
+            tile_scheduler.advance_to_next_work()
+            work_tile = tile_scheduler.get_current_work()
+
+    @cute.jit
+    def _sm8x_cp_async_tile(
+        self,
+        gmem_tiled_copy: cute.TiledCopy,
+        gTile: cute.Tensor,
+        sTile: cute.Tensor,
+        cTile: cute.Tensor,
+        valid_rows: Int32,
+        head_dim: cutlass.Constexpr[int],
+        check_hdim_oob: cutlass.Constexpr[bool],
+        tidx: Int32,
+        copy_threads: cutlass.Constexpr[int],
+    ):
+        if const_expr(copy_threads == self.num_mma_threads) or tidx < Int32(
+            copy_threads
+        ):
+            thr_copy = gmem_tiled_copy.get_slice(tidx)
+            tXgX = thr_copy.partition_S(gTile)
+            tXsX = thr_copy.partition_D(sTile)
+            tXcX = thr_copy.partition_S(cTile)
+            t0XcX = gmem_tiled_copy.get_slice(0).partition_S(cTile)
+            tXpX = (
+                cute_ops.predicate_k(tXcX, limit=head_dim)
+                if const_expr(check_hdim_oob)
+                else None
+            )
+            r_zero_vec = cute.make_fragment_like(tXsX[None, 0, 0], self.dtype)
+            r_zero_vec.fill(self.dtype(0))
+            for m in cutlass.range_constexpr(cute.size(tXsX.shape[1])):
+                row_ok = t0XcX[0, m, 0][0] < valid_rows - tXcX[0][0]
+                if row_ok:
+                    if const_expr(not check_hdim_oob):
+                        cute.copy(
+                            gmem_tiled_copy,
+                            tXgX[None, m, None],
+                            tXsX[None, m, None],
+                        )
+                    else:
+                        for k in cutlass.range_constexpr(cute.size(tXsX.shape[2])):
+                            if tXpX[0, m, k]:
+                                cute.copy(
+                                    gmem_tiled_copy,
+                                    tXgX[None, m, k],
+                                    tXsX[None, m, k],
+                                )
+                            else:
+                                cute.autovec_copy(r_zero_vec, tXsX[None, m, k])
+                else:
+                    for k in cutlass.range_constexpr(cute.size(tXsX.shape[2])):
+                        cute.autovec_copy(r_zero_vec, tXsX[None, m, k])
+
+    @cute.jit
+    def _sm8x_mma_one_n_block(
+        self,
+        n_block: Int32,
+        mK_cur: cute.Tensor,
+        mV_cur: cute.Tensor,
+        sK_stage: cute.Tensor,
+        sV_stage: cute.Tensor,
+        cK: cute.Tensor,
+        cV: cute.Tensor,
+        sm8x_copy_K: cute.TiledCopy,
+        sm8x_copy_V: cute.TiledCopy,
+        tidx: Int32,
+        thr_mma_qk: cute.TiledMma,
+        thr_mma_pv: cute.TiledMma,
+        tSrQ: cute.Tensor,
+        tSrK: cute.Tensor,
+        tOrVt: cute.Tensor,
+        acc_O: cute.Tensor,
+        smem_thr_copy_Q: cute.TiledCopy,
+        smem_thr_copy_K: cute.TiledCopy,
+        smem_thr_copy_V: cute.TiledCopy,
+        tSsQ: cute.Tensor,
+        tSsK: cute.Tensor,
+        tOsVt: cute.Tensor,
+        softmax: Softmax,
+        seqlen: SeqlenInfoQK,
+        mask_fn: Callable,
+        is_first_n_block: cutlass.Constexpr = False,
+        mask_v_bounds: cutlass.Constexpr = False,
+        valid_k_hi: Optional[Int32] = None,
+        valid_k_lo: Optional[Int32] = None,
+    ):
+        valid_k_rows = cutlass.max(seqlen.seqlen_k - n_block * self.tile_n, Int32(0))
+        gK_block = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
+        self._sm8x_cp_async_tile(
+            sm8x_copy_K,
+            gK_block,
+            sK_stage,
+            cK,
+            valid_k_rows,
+            self.head_dim,
+            self.check_hdim_oob,
+            tidx,
+            self.sm8x_copy_K_threads,
+        )
+        cute.arch.cp_async_commit_group()
+
+        if const_expr(self.math_phase != "statistics"):
+            gV_block = cute.local_tile(
+                mV_cur, (self.tile_n, self.tile_hdimv), (n_block, 0)
+            )
+            self._sm8x_cp_async_tile(
+                sm8x_copy_V,
+                gV_block,
+                sV_stage,
+                cV,
+                valid_k_rows,
+                self.head_dim_v,
+                self.check_hdim_v_oob,
+                tidx,
+                self.sm8x_copy_V_threads,
+            )
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(1)
+        else:
+            cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+
+        acc_shape_S = thr_mma_qk.partition_shape_C((self.tile_m, self.tile_n))
+        acc_S = cute.make_rmem_tensor(acc_shape_S, Float32)
+        acc_S.fill(0.0)
+        warp_mma_gemm(
+            thr_mma_qk,
+            acc_S,
+            tSrQ,
+            tSrK,
+            tSsQ,
+            tSsK[None, None, None, 0],
+            smem_thr_copy_Q,
+            smem_thr_copy_K,
+        )
+
+        if const_expr(self.math_phase != "flash"):
+            rounded = acc_S.load().to(self.dtype).to(Float32)
+            acc_S.store((rounded * softmax.softmax_scale).to(self.dtype).to(Float32))
+        mask_fn(acc_S, n_block=n_block)
+        if const_expr(self.math_phase == "normalized"):
+            softmax.normalized_probabilities(acc_S)
+        else:
+            row_scale = softmax.online_softmax(
+                acc_S, is_first=is_first_n_block, check_inf=True
+            )
+            if const_expr(self.math_phase == "flash"):
+                softmax.rescale_O(acc_O, row_scale)
+
+        if const_expr(self.math_phase != "statistics"):
+            rP = cute.make_fragment_like(acc_S, self.dtype)
+            rP.store(acc_S.load().to(self.dtype))
+            tOrP = layout_utils.reshape_acc_to_frgA(rP)
+
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+            n_block_base = n_block * self.tile_n
+            warp_mma_gemm_rs(
+                thr_mma_pv,
+                acc_O,
+                tOrP,
+                tOrVt,
+                tOsVt[None, None, None, 0],
+                smem_thr_copy_V,
+                tCcB=thr_mma_pv.partition_B(
+                    cute.make_identity_tensor((self.tile_hdimv, self.tile_n))
+                )
+                if const_expr(is_first_n_block or self.is_block_sparse or mask_v_bounds)
+                else None,
+                valid_k=(
+                    valid_k_hi - n_block_base
+                    if const_expr(valid_k_hi is not None)
+                    else seqlen.seqlen_k - n_block_base
+                ),
+                valid_k_lo=(
+                    valid_k_lo - n_block_base
+                    if const_expr(valid_k_lo is not None)
+                    else None
+                ),
+            )
+        cute.arch.sync_threads()
+
+    @cute.kernel
+    def kernel_sm8x(
+        self,
+        mQ: cute.Tensor,
+        mK: cute.Tensor,
+        mV: cute.Tensor,
+        mO: cute.Tensor,
+        mLSE: Optional[cute.Tensor],
+        mCuSeqlensQ: Optional[cute.Tensor],
+        mCuSeqlensK: Optional[cute.Tensor],
+        mBlockIndices: Optional[cute.Tensor],
+        mBlockOffsets: Optional[cute.Tensor],
+        mAttentionSinkBias: cute.Tensor,
+        has_attention_sink_bias: cutlass.Constexpr,
+        softmax_scale_log2: Float32,
+        softmax_scale: Optional[Float32],
+        window_size_left: Optional[Int32],
+        window_size_right: Optional[Int32],
+        sQ_layout: cute.ComposedLayout,
+        sK_layout: cute.ComposedLayout,
+        sV_layout: cute.ComposedLayout,
+        sO_layout: cute.ComposedLayout,
+        sm8x_copy_Q: cute.TiledCopy,
+        sm8x_copy_K: cute.TiledCopy,
+        sm8x_copy_V: cute.TiledCopy,
+        gmem_tiled_copy_O: cute.TiledCopy,
+        tiled_mma_qk: cute.TiledMma,
+        tiled_mma_pv: cute.TiledMma,
+        tile_sched_params,
+        TileScheduler: cutlass.Constexpr,
+        SharedStorage: cutlass.Constexpr,
+        logical_seqlen_q_static: cutlass.Constexpr,
+        logical_seqlen_k_static: cutlass.Constexpr,
+        aux_tensors=None,
+    ):
+        tidx = cute.arch.thread_idx()[0]
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+
+        sQ = storage.sQ.get_tensor(sQ_layout.outer, swizzle=sQ_layout.inner)
+        sK = storage.sK.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
+        sV = storage.sV.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
+        sK_stage = sK[None, None, 0]
+        sV_stage = sV[None, None, 0]
+        sVt = layout_utils.transpose_view(sV)
+        sO = storage.sQ.get_tensor(
+            sO_layout.outer, swizzle=sO_layout.inner, dtype=self.dtype
+        )
+
+        thr_mma_qk = tiled_mma_qk.get_slice(tidx)
+        thr_mma_pv = tiled_mma_pv.get_slice(tidx)
+        tSrQ = thr_mma_qk.make_fragment_A(thr_mma_qk.partition_A(sQ))
+        tSrK = thr_mma_qk.make_fragment_B(thr_mma_qk.partition_B(sK_stage))
+        tOrVt = thr_mma_pv.make_fragment_B(thr_mma_pv.partition_B(sVt[None, None, 0]))
+        acc_shape_O = thr_mma_pv.partition_shape_C((self.tile_m, self.tile_hdimv))
+        acc_O = cute.make_rmem_tensor(acc_shape_O, Float32)
+        cQ = cute.make_identity_tensor((self.tile_m, self.tile_hdim))
+        cK = cute.make_identity_tensor((self.tile_n, self.tile_hdim))
+        cV = cute.make_identity_tensor((self.tile_n, self.tile_hdimv))
+        cO = cute.make_identity_tensor((self.tile_m, self.tile_hdimv))
+        taccOcO = thr_mma_pv.partition_C(cO)
+        taccOcO_mn = layout_utils.reshape_acc_to_mn(taccOcO)
+
+        smem_copy_atom_QK = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
+            self.dtype,
+        )
+        smem_copy_atom_V = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4),
+            self.dtype,
+        )
+        smem_thr_copy_Q = cute_ops.make_tiled_copy_A(
+            smem_copy_atom_QK, tiled_mma_qk
+        ).get_slice(tidx)
+        smem_thr_copy_K = cute_ops.make_tiled_copy_B(
+            smem_copy_atom_QK, tiled_mma_qk
+        ).get_slice(tidx)
+        smem_thr_copy_V = cute_ops.make_tiled_copy_B(
+            smem_copy_atom_V, tiled_mma_pv
+        ).get_slice(tidx)
+        tSsQ = smem_thr_copy_Q.partition_S(sQ)
+        tSsK = smem_thr_copy_K.partition_S(sK)
+        tOsVt = smem_thr_copy_V.partition_S(sVt)
+
+        block_info = BlockInfo(
+            self.tile_m,
+            self.tile_n,
+            self.is_causal,
+            self.is_local,
+            window_size_left,
+            window_size_right,
+            qhead_per_kvhead_packgqa=1,
+            is_block_sparse=self.is_block_sparse,
+            mBlockIndices=mBlockIndices,
+            mBlockOffsets=mBlockOffsets,
+            per_segment_tiles=self.per_segment_tiles,
+        )
+        SeqlenInfoCls = partial(
+            SeqlenInfoQK.create,
+            seqlen_q_static=logical_seqlen_q_static,
+            seqlen_k_static=logical_seqlen_k_static,
+            mCuSeqlensQ=mCuSeqlensQ,
+            mCuSeqlensK=mCuSeqlensK,
+        )
+        tile_scheduler = TileScheduler.create(tile_sched_params)
+        work_tile = tile_scheduler.initial_work_tile_info()
+        softmax_num_rows = acc_O.shape[0][0] * acc_O.shape[1]
+        softmax = Softmax.create(
+            softmax_scale_log2,
+            num_rows=softmax_num_rows,
+            softmax_scale=softmax_scale,
+            prescaled=self.math_phase != "flash",
+        )
+
+        while work_tile.is_valid_tile:
+            m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
+            del split_idx
+            seqlen = SeqlenInfoCls(batch_idx)
+            if const_expr(cute.rank(mQ) == 4):
+                mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[
+                    None, None, head_idx
+                ]
+            elif const_expr(seqlen.has_cu_seqlens_q):
+                mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=2)[
+                    None, None, head_idx
+                ]
+            else:
+                mQ_cur = mQ[None, None, head_idx]
+
+            head_idx_kv = head_idx // self.qhead_per_kvhead
+            if const_expr(cute.rank(mK) == 4):
+                mK_cur = seqlen.offset_batch_K(mK, batch_idx, dim=3)[
+                    None, None, head_idx_kv
+                ]
+                mV_cur = seqlen.offset_batch_K(mV, batch_idx, dim=3)[
+                    None, None, head_idx_kv
+                ]
+            elif const_expr(seqlen.has_cu_seqlens_k):
+                mK_cur = seqlen.offset_batch_K(mK, batch_idx, dim=2)[
+                    None, None, head_idx_kv
+                ]
+                mV_cur = seqlen.offset_batch_K(mV, batch_idx, dim=2)[
+                    None, None, head_idx_kv
+                ]
+            else:
+                mK_cur = mK[None, None, head_idx_kv]
+                mV_cur = mV[None, None, head_idx_kv]
+
+            gQ = cute.local_tile(mQ_cur, (self.tile_m, self.tile_hdim), (m_block, 0))
+            valid_q_rows = cutlass.max(
+                seqlen.seqlen_q - m_block * self.tile_m, Int32(0)
+            )
+            self._sm8x_cp_async_tile(
+                sm8x_copy_Q,
+                gQ,
+                sQ,
+                cQ,
+                valid_q_rows,
+                self.head_dim,
+                self.check_hdim_oob,
+                tidx,
+                self.sm8x_copy_Q_threads,
+            )
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+
+            softmax.reset()
+            if const_expr(self.math_phase == "normalized"):
+                for r in cutlass.range_constexpr(softmax.num_rows):
+                    normalization_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
+                    if normalization_row < seqlen.seqlen_q:
+                        softmax.row_max[r] = aux_tensors[0][
+                            head_idx, seqlen.offset_q + normalization_row
+                        ]
+                        softmax.row_sum[r] = aux_tensors[1][
+                            head_idx, seqlen.offset_q + normalization_row
+                        ]
+            acc_O.fill(0.0)
+
+            mask = AttentionMask(
+                self.tile_m,
+                self.tile_n,
+                seqlen,
+                block_info.window_size_left,
+                block_info.window_size_right,
+                1,
+            )
+            mask_fn = partial(
+                mask.apply_mask,
+                batch_idx=batch_idx,
+                head_idx=head_idx,
+                m_block=m_block,
+                thr_mma=thr_mma_qk,
+                mask_causal=self.is_causal,
+                mask_local=self.is_local,
+                aux_tensors=aux_tensors,
+                fastdiv_mods=None,
+                mask_mod=self.mask_mod,
+            )
+
+            if const_expr(block_info.is_block_sparse):
+                list_offset, list_count = block_info.n_block_list(seqlen, m_block)
+                for list_i in cutlass.range(list_count, unroll=1):
+                    n_block = block_info.n_block_from_list(
+                        list_offset, list_count, list_i
+                    )
+                    self._sm8x_mma_one_n_block(
+                        n_block,
+                        mK_cur,
+                        mV_cur,
+                        sK_stage,
+                        sV_stage,
+                        cK,
+                        cV,
+                        sm8x_copy_K,
+                        sm8x_copy_V,
+                        tidx,
+                        thr_mma_qk,
+                        thr_mma_pv,
+                        tSrQ,
+                        tSrK,
+                        tOrVt,
+                        acc_O,
+                        smem_thr_copy_Q,
+                        smem_thr_copy_K,
+                        smem_thr_copy_V,
+                        tSsQ,
+                        tSsK,
+                        tOsVt,
+                        softmax,
+                        seqlen,
+                        partial(mask_fn, mask_seqlen=True),
+                    )
+            else:
+                m_idx_min = m_block * self.tile_m
+                m_idx_max_excl = cutlass.min(
+                    (m_block + 1) * self.tile_m, seqlen.seqlen_q
+                )
+                q_to_k_offset = seqlen.seqlen_k - seqlen.seqlen_q
+                tile_k_valid_hi = seqlen.seqlen_k
+                if const_expr(self.is_causal):
+                    tile_k_valid_hi = cutlass.min(
+                        tile_k_valid_hi, m_idx_max_excl + q_to_k_offset
+                    )
+                if const_expr(
+                    self.is_local and block_info.window_size_right is not None
+                ):
+                    tile_k_valid_hi = cutlass.min(
+                        tile_k_valid_hi,
+                        m_idx_max_excl + q_to_k_offset + block_info.window_size_right,
+                    )
+                tile_k_valid_lo = (
+                    cutlass.max(
+                        m_idx_min + q_to_k_offset - block_info.window_size_left,
+                        Int32(0),
+                    )
+                    if const_expr(
+                        self.is_local and block_info.window_size_left is not None
+                    )
+                    else None
+                )
+                n_block_min, n_block_max = block_info.get_n_block_min_max(
+                    seqlen, m_block
+                )
+                if n_block_max > n_block_min:
+                    self._sm8x_mma_one_n_block(
+                        n_block_max - 1,
+                        mK_cur,
+                        mV_cur,
+                        sK_stage,
+                        sV_stage,
+                        cK,
+                        cV,
+                        sm8x_copy_K,
+                        sm8x_copy_V,
+                        tidx,
+                        thr_mma_qk,
+                        thr_mma_pv,
+                        tSrQ,
+                        tSrK,
+                        tOrVt,
+                        acc_O,
+                        smem_thr_copy_Q,
+                        smem_thr_copy_K,
+                        smem_thr_copy_V,
+                        tSsQ,
+                        tSsK,
+                        tOsVt,
+                        softmax,
+                        seqlen,
+                        partial(mask_fn, mask_seqlen=True),
+                        is_first_n_block=True,
+                        valid_k_hi=tile_k_valid_hi,
+                        valid_k_lo=tile_k_valid_lo,
+                    )
+                    n_block_max -= 1
+
+                    if const_expr(self.is_causal or self.is_local):
+                        n_block_min_causal_local_mask = (
+                            block_info.get_n_block_min_causal_local_mask(
+                                seqlen, m_block, n_block_min
+                            )
+                        )
+                        for n_tile in cutlass.range(
+                            n_block_max - n_block_min_causal_local_mask, unroll=1
+                        ):
+                            self._sm8x_mma_one_n_block(
+                                n_block_max - 1 - n_tile,
+                                mK_cur,
+                                mV_cur,
+                                sK_stage,
+                                sV_stage,
+                                cK,
+                                cV,
+                                sm8x_copy_K,
+                                sm8x_copy_V,
+                                tidx,
+                                thr_mma_qk,
+                                thr_mma_pv,
+                                tSrQ,
+                                tSrK,
+                                tOrVt,
+                                acc_O,
+                                smem_thr_copy_Q,
+                                smem_thr_copy_K,
+                                smem_thr_copy_V,
+                                tSsQ,
+                                tSsK,
+                                tOsVt,
+                                softmax,
+                                seqlen,
+                                partial(mask_fn, mask_seqlen=False),
+                                mask_v_bounds=self.is_local,
+                                valid_k_hi=tile_k_valid_hi,
+                                valid_k_lo=tile_k_valid_lo,
+                            )
+                        n_block_max = cutlass.min(
+                            n_block_max, n_block_min_causal_local_mask
+                        )
+
+                    n_block_min_before_local_mask = (
+                        block_info.get_n_block_min_before_local_mask(
+                            seqlen, m_block, n_block_min
+                        )
+                    )
+                    n_block_min_before_local_mask = cutlass.min(
+                        n_block_min_before_local_mask, n_block_max
+                    )
+                    for n_tile in cutlass.range(
+                        n_block_max - n_block_min_before_local_mask, unroll=1
+                    ):
+                        self._sm8x_mma_one_n_block(
+                            n_block_max - 1 - n_tile,
+                            mK_cur,
+                            mV_cur,
+                            sK_stage,
+                            sV_stage,
+                            cK,
+                            cV,
+                            sm8x_copy_K,
+                            sm8x_copy_V,
+                            tidx,
+                            thr_mma_qk,
+                            thr_mma_pv,
+                            tSrQ,
+                            tSrK,
+                            tOrVt,
+                            acc_O,
+                            smem_thr_copy_Q,
+                            smem_thr_copy_K,
+                            smem_thr_copy_V,
+                            tSsQ,
+                            tSsK,
+                            tOsVt,
+                            softmax,
+                            seqlen,
+                            partial(mask_fn, mask_seqlen=False),
+                        )
+                    n_block_max = n_block_min_before_local_mask
+
+                    if const_expr(
+                        self.is_local and block_info.window_size_left is not None
+                    ):
+                        for n_tile in cutlass.range(
+                            n_block_max - n_block_min, unroll=1
+                        ):
+                            self._sm8x_mma_one_n_block(
+                                n_block_max - 1 - n_tile,
+                                mK_cur,
+                                mV_cur,
+                                sK_stage,
+                                sV_stage,
+                                cK,
+                                cV,
+                                sm8x_copy_K,
+                                sm8x_copy_V,
+                                tidx,
+                                thr_mma_qk,
+                                thr_mma_pv,
+                                tSrQ,
+                                tSrK,
+                                tOrVt,
+                                acc_O,
+                                smem_thr_copy_Q,
+                                smem_thr_copy_K,
+                                smem_thr_copy_V,
+                                tSsQ,
+                                tSsK,
+                                tOsVt,
+                                softmax,
+                                seqlen,
+                                partial(mask_fn, mask_seqlen=False),
+                                mask_v_bounds=True,
+                                valid_k_hi=tile_k_valid_hi,
+                                valid_k_lo=tile_k_valid_lo,
+                            )
+
+            sink_val = None
+            if const_expr(has_attention_sink_bias):
+                sink_val = cute.make_rmem_tensor(softmax.num_rows, Float32)
+                for r in cutlass.range_constexpr(softmax.num_rows):
+                    sink_val[r] = mAttentionSinkBias[head_idx]
+            if const_expr(self.math_phase == "statistics"):
+                row_inverse_sum = softmax.finalize()
+                if taccOcO_mn[0, 0][1] == 0:
+                    for r in cutlass.range_constexpr(softmax.num_rows):
+                        statistics_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
+                        if statistics_row < seqlen.seqlen_q:
+                            absolute_row = seqlen.offset_q + statistics_row
+                            aux_tensors[0][head_idx, absolute_row] = softmax.row_max[r]
+                            aux_tensors[1][head_idx, absolute_row] = row_inverse_sum[r]
+                            mLSE[absolute_row, head_idx] = softmax.row_sum[r]
+            else:
+                if const_expr(self.math_phase == "flash"):
+                    row_scale = softmax.finalize(sink_val=sink_val)
+                    softmax.rescale_O(acc_O, row_scale)
+                self.epilogue(
+                    acc_O,
+                    softmax.row_sum,
+                    mO,
+                    mLSE if const_expr(self.math_phase == "flash") else None,
+                    sO,
+                    seqlen,
+                    gmem_tiled_copy_O,
+                    None,
+                    tiled_mma_pv,
+                    tidx,
+                    m_block,
+                    head_idx,
+                    batch_idx,
+                )
+
+            cute.arch.sync_threads()
             tile_scheduler.advance_to_next_work()
             work_tile = tile_scheduler.get_current_work()
