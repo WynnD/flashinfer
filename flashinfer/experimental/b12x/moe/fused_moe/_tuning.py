@@ -921,6 +921,88 @@ def _sm121_trellis_t256_m64_prefill_tile(
     return None
 
 
+def _sm86_trellis_t256_prefill_config(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    *,
+    pinned_occ: int | None,
+) -> tuple[tuple[int, int, int, int], int, int, int] | None:
+    """SM86 M>=32 uniform trellis_t256 m8 prefill launch defaults.
+
+    SM86 GPUs have a 100 KiB per-SM shared memory ceiling. For uniform
+    ``trellis_t256`` packed ``w4a16_block_size_m=8`` prefill launches
+    (``num_tokens >= 32``), 4 pipeline stages cap residency at 1 CTA/SM.
+    Selecting 3 pipeline stages with ``w4a16_small_m_occupancy=2`` fits two
+    resident CTAs/SM without repacking weights, while leaving ``num_tokens < 32``
+    decode and ``bsm >= 16`` launches (which remain at 1 CTA/SM) at 4 stages.
+    """
+    if not _uniform_trellis_w4a16_tunable(query):
+        return None
+    if config.backend != "w4a16" or config.w4a16_route_mode != "packed":
+        return None
+    if config.w4a16_tile_config is not None or config.w4a16_pipeline_stages is not None:
+        return None
+    if query.num_tokens < 32 or pinned_occ == 1:
+        return None
+    if query.controls.get("trellis_decode_table", "auto") == "full":
+        return None
+    if not _w4a16_small_m_occupancy_eligible(query, config):
+        return None
+    from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
+    from b12x.moe._shared.kernels.w4a16.kernel.config import (
+        _DEFAULT_MAX_SHARED_MEM,
+        _candidate_tile_fits,
+    )
+
+    bsm = (
+        query.w4a16_block_size_m
+        if query.w4a16_block_size_m is not None
+        else select_route_block_size_m(
+            query.num_tokens,
+            query.top_k,
+            query.route_num_experts or query.num_experts,
+        )
+    )
+    if bsm != 8:
+        return None
+    candidates: list[tuple[int, int, int, int]] = []
+    if query.hidden_size % 256 == 0 and query.intermediate_size % 256 == 0:
+        candidates.append((64, 256, 64, 256))
+    else:
+        candidates.append(
+            (128, 128, 64, 256)
+            if query.hidden_size % 256 == 0
+            else (128, 128, 128, 128)
+        )
+    candidates.append((64, 128, 64, 128))
+
+    weight_bits = trellis_planner_weight_bits(query.trellis_bits or 3)
+    for tile in candidates:
+        if all(
+            _candidate_tile_fits(
+                problem_n=n,
+                problem_k=k,
+                cta_m_blocks=1,
+                tile_n=tn,
+                tile_k=tk,
+                cta_threads=tn * tk // 64,
+                max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+                weight_layout="trellis_t256",
+                scale_format="e4m3_k32",
+                weight_bits=weight_bits,
+                uses_m_block_8=True,
+                pipeline_stages=3,
+                small_m_occupancy=2,
+            )
+            for (n, k), (tk, tn) in (
+                ((query.intermediate_size, query.hidden_size), tile[:2]),
+                ((query.hidden_size, query.intermediate_size), tile[2:]),
+            )
+        ):
+            return tile, 8, 3, 2
+    return None
+
+
 def _sm121_csf_small_m_band(query: MoeDecodeQuery, config: MoeDecodeConfig) -> bool:
     """Small-M packed NVFP4+CSF decode band where SM121 prefers occ=2 + inline CSF."""
     return bool(
@@ -2553,6 +2635,25 @@ def _default_config(
                 w4a16_tile_config=m64_tile,
                 w4a16_block_size_m=64,
                 w4a16_pipeline_stages=3,
+            )
+        elif (
+            device is not None
+            and device.compute_capability == (8, 6)
+            and (
+                sm86_prefill := _sm86_trellis_t256_prefill_config(
+                    query, config, pinned_occ=pinned_occ
+                )
+            )
+            is not None
+        ):
+            sm86_tile, sm86_bsm, sm86_stages, sm86_occ = sm86_prefill
+            config = replace(
+                config,
+                w4a16_route_mode="packed",
+                w4a16_tile_config=sm86_tile,
+                w4a16_block_size_m=sm86_bsm,
+                w4a16_pipeline_stages=sm86_stages,
+                w4a16_small_m_occupancy=sm86_occ,
             )
     config = replace(
         config,

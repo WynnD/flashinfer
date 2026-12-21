@@ -132,7 +132,17 @@ untuned `m8` decode default promotes 256-thread tiles with
 unpinned. On SM121, untuned `M >= 64` uniform `trellis_t256` prefill (`w4a16_block_size_m=64`)
 also promotes `(64, 128, 64, 128)` with `w4a16_pipeline_stages=3` when
 `intermediate_size % 256 != 0` or `hidden_size % 256 != 0` so two CTAs stay
-resident per SM while leaving SM120 and SM103 4-stage defaults unchanged. Across the remaining eligible CSF paths on SM121, untuned
+resident per SM while leaving SM120 and SM103 4-stage defaults unchanged. On SM86,
+untuned `num_tokens >= 32` uniform `trellis_t256` packed `w4a16_block_size_m=8`
+prefill promotes `w4a16_pipeline_stages=3` and `w4a16_small_m_occupancy=2` with
+a geometry-checked 256-thread tile (`(64, 256, 64, 256)` when both
+`hidden_size` and `intermediate_size` are divisible by 256,
+`(128, 128, 64, 256)` when only `hidden_size` is divisible by 256,
+`(128, 128, 128, 128)` otherwise, falling back to `(64, 128, 64, 128)`) when
+occupancy is not pinned to `1` and `trellis_decode_table != "full"`, doubling
+CTA residency from 1 to 2 CTAs/SM within SM86's 100 KiB SMEM/SM budget while
+leaving `num_tokens < 32` decode, `w4a16_block_size_m >= 16` launches, and
+SM80/SM89/SM120/SM103 defaults unchanged. Across the remaining eligible CSF paths on SM121, untuned
 defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `w4a16_small_m_occupancy=1`) through `128 * num_experts` routed rows from
 `num_tokens >= 16` on explicit A4-prefill plans (`a4_prefill=True`) or
