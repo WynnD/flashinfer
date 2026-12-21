@@ -7,6 +7,11 @@ lossless in BF16 and sharing 1 scale byte across all 16 weights), and contracts
 against up to 8×8 = 64 contiguous BF16 activation rows (up to 32 for strided
 inputs) via ``bf16_mma_m16n8k16_f32``.
 
+On SM8x (SM80/SM86/SM89) targets the SM120-only conversion/scale/load PTX is
+replaced at trace time by the bit-exact shims in ``_sm8x_dequant`` (integer/FP32
+decode + FP32 scale + ``cvt.rn.bf16x2.f32``, two 128-bit loads instead of one
+256-bit load), and PDL/DSMEM are forced off.
+
 When ``split_k > 1``, partials are written to caller-provided workspace scratch
 with coalesced 128-bit L2-coherent vector stores/loads and reduced inside the
 same launch by the last arriving CTA per 16-row N-tile, eliminating a separate
@@ -52,6 +57,13 @@ from b12x._lib.utils.dsmem import (
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
+
+from ._sm8x_dequant import (
+    e4m3x4_scaled_to_bf16x2x2_sm8x,
+    is_sm8x_target,
+    ld_global_v8_as_2xv4_sm8x,
+    ue8m0_to_bf16x2_sm8x,
+)
 
 MXFP8_TC_GEMV_MAX_ROWS = 64
 _LANES = 32
@@ -193,6 +205,24 @@ def _e4m3x4_scaled_to_bf16x2x2_sm120(
         Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
+
+
+@cute.jit
+def _ue8m0_to_bf16x2(scale_byte: Uint32, sm8x: cutlass.Constexpr[bool] = False):
+    if cutlass.const_expr(sm8x):
+        return ue8m0_to_bf16x2_sm8x(scale_byte)
+    return _ue8m0_to_bf16x2_sm120(scale_byte)
+
+
+@cute.jit
+def _e4m3x4_scaled_to_bf16x2x2(
+    packed4: Uint32,
+    factors_bf16x2: Uint32,
+    sm8x: cutlass.Constexpr[bool] = False,
+):
+    if cutlass.const_expr(sm8x):
+        return e4m3x4_scaled_to_bf16x2x2_sm8x(packed4, factors_bf16x2)
+    return _e4m3x4_scaled_to_bf16x2x2_sm120(packed4, factors_bf16x2)
 
 
 @dsl_user_op
@@ -395,8 +425,13 @@ def _ld_global_nc_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
 
 @cute.jit
 def _load_weight_v8_u32_checked(
-    w_base: Int64, addr: Int64, coherent: cutlass.Constexpr[bool] = False
+    w_base: Int64,
+    addr: Int64,
+    coherent: cutlass.Constexpr[bool] = False,
+    sm8x: cutlass.Constexpr[bool] = False,
 ):
+    if cutlass.const_expr(sm8x):
+        return ld_global_v8_as_2xv4_sm8x(addr, coherent)
     p0 = Uint32(0)
     p1 = Uint32(0)
     p2 = Uint32(0)
@@ -417,7 +452,13 @@ def _load_weight_v8_u32_checked(
 
 
 @cute.jit
-def _load_weight_v8_u32(addr: Int64, coherent: cutlass.Constexpr[bool] = False):
+def _load_weight_v8_u32(
+    addr: Int64,
+    coherent: cutlass.Constexpr[bool] = False,
+    sm8x: cutlass.Constexpr[bool] = False,
+):
+    if cutlass.const_expr(sm8x):
+        return ld_global_v8_as_2xv4_sm8x(addr, coherent)
     if cutlass.const_expr(coherent):
         return _ld_global_evict_v8_u32(addr)
     return _ld_global_nc_evict_v8_u32(addr)
@@ -625,6 +666,7 @@ class MXFP8MultiRowTCGemvKernel:
         use_pdl: bool = False,
         rhs_prefetch_ready: bool = False,
         use_dsmem: bool = False,
+        sm8x: bool = False,
     ):
         """Initialize kernel parameters.
 
@@ -637,11 +679,13 @@ class MXFP8MultiRowTCGemvKernel:
         self.max_m_tiles = int(max_m_tiles)
         self.split_k = int(split_k)
         self.n_per_cta = int(n_per_cta)
-        self.use_pdl = bool(use_pdl)
+        # SM8x (Ampere/Ada) has no programmatic dependent launch or cluster DSMEM.
+        self.sm8x = bool(sm8x)
+        self.use_pdl = bool(use_pdl) and not self.sm8x
         if type(rhs_prefetch_ready) is not bool:
             raise TypeError("rhs_prefetch_ready must be a boolean")
         self.rhs_prefetch_ready = rhs_prefetch_ready and self.use_pdl
-        self.use_dsmem = bool(use_dsmem)
+        self.use_dsmem = bool(use_dsmem) and not self.sm8x
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -997,17 +1041,25 @@ class MXFP8MultiRowTCGemvKernel:
                             cur_sa_u8 = pre_sa_u8
                             cur_sb_u8 = pre_sb_u8
                         else:
-                            cur_pa = _load_weight_v8_u32(wa_base, self.use_pdl)
-                            cur_pb = _load_weight_v8_u32(wb_base, self.use_pdl)
+                            cur_pa = _load_weight_v8_u32(
+                                wa_base, self.use_pdl, sm8x=self.sm8x
+                            )
+                            cur_pb = _load_weight_v8_u32(
+                                wb_base, self.use_pdl, sm8x=self.sm8x
+                            )
                             cur_sa_u8 = _load_u8(sa_base, self.use_pdl)
                             cur_sb_u8 = _load_u8(sb_base, self.use_pdl)
                         for pstep in cutlass.range_constexpr(pair_steps):
                             if cutlass.const_expr(pstep + 1 < pair_steps):
                                 next_pa = _load_weight_v8_u32(
-                                    wa_base + Int64((pstep + 1) * 128), self.use_pdl
+                                    wa_base + Int64((pstep + 1) * 128),
+                                    self.use_pdl,
+                                    sm8x=self.sm8x,
                                 )
                                 next_pb = _load_weight_v8_u32(
-                                    wb_base + Int64((pstep + 1) * 128), self.use_pdl
+                                    wb_base + Int64((pstep + 1) * 128),
+                                    self.use_pdl,
+                                    sm8x=self.sm8x,
                                 )
                                 next_sa_u8 = _load_u8(
                                     sa_base + Int64((pstep + 1) * 512), self.use_pdl
@@ -1015,20 +1067,20 @@ class MXFP8MultiRowTCGemvKernel:
                                 next_sb_u8 = _load_u8(
                                     sb_base + Int64((pstep + 1) * 512), self.use_pdl
                                 )
-                            sa = _ue8m0_to_bf16x2_sm120(cur_sa_u8)
-                            sb = _ue8m0_to_bf16x2_sm120(cur_sb_u8)
+                            sa = _ue8m0_to_bf16x2(cur_sa_u8, sm8x=self.sm8x)
+                            sb = _ue8m0_to_bf16x2(cur_sb_u8, sm8x=self.sm8x)
                             for quarter in cutlass.range_constexpr(4):
-                                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                    cur_pa[quarter * 2], sa
+                                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2(
+                                    cur_pa[quarter * 2], sa, sm8x=self.sm8x
                                 )
-                                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                    cur_pa[quarter * 2 + 1], sa
+                                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2(
+                                    cur_pa[quarter * 2 + 1], sa, sm8x=self.sm8x
                                 )
-                                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                    cur_pb[quarter * 2], sb
+                                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2(
+                                    cur_pb[quarter * 2], sb, sm8x=self.sm8x
                                 )
-                                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                    cur_pb[quarter * 2 + 1], sb
+                                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2(
+                                    cur_pb[quarter * 2 + 1], sb, sm8x=self.sm8x
                                 )
                                 px = x_ptr0 + Int64(pstep * 256 + quarter * 16)
                                 x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
@@ -1071,25 +1123,33 @@ class MXFP8MultiRowTCGemvKernel:
                         if cutlass.const_expr(self.rhs_prefetch_ready):
                             pa_words = pre_pa
                             pb_words = pre_pb
-                            sa = _ue8m0_to_bf16x2_sm120(pre_sa_u8)
-                            sb = _ue8m0_to_bf16x2_sm120(pre_sb_u8)
+                            sa = _ue8m0_to_bf16x2(pre_sa_u8, sm8x=self.sm8x)
+                            sb = _ue8m0_to_bf16x2(pre_sb_u8, sm8x=self.sm8x)
                         else:
-                            pa_words = _load_weight_v8_u32(wa_base, self.use_pdl)
-                            pb_words = _load_weight_v8_u32(wb_base, self.use_pdl)
-                            sa = _ue8m0_to_bf16x2_sm120(_load_u8(sa_base, self.use_pdl))
-                            sb = _ue8m0_to_bf16x2_sm120(_load_u8(sb_base, self.use_pdl))
+                            pa_words = _load_weight_v8_u32(
+                                wa_base, self.use_pdl, sm8x=self.sm8x
+                            )
+                            pb_words = _load_weight_v8_u32(
+                                wb_base, self.use_pdl, sm8x=self.sm8x
+                            )
+                            sa = _ue8m0_to_bf16x2(
+                                _load_u8(sa_base, self.use_pdl), sm8x=self.sm8x
+                            )
+                            sb = _ue8m0_to_bf16x2(
+                                _load_u8(sb_base, self.use_pdl), sm8x=self.sm8x
+                            )
                         for quarter in cutlass.range_constexpr(4):
-                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pa_words[quarter * 2], sa
+                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2(
+                                pa_words[quarter * 2], sa, sm8x=self.sm8x
                             )
-                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pa_words[quarter * 2 + 1], sa
+                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2(
+                                pa_words[quarter * 2 + 1], sa, sm8x=self.sm8x
                             )
-                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pb_words[quarter * 2], sb
+                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2(
+                                pb_words[quarter * 2], sb, sm8x=self.sm8x
                             )
-                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pb_words[quarter * 2 + 1], sb
+                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2(
+                                pb_words[quarter * 2 + 1], sb, sm8x=self.sm8x
                             )
                             px = x_ptr0 + Int64(quarter * 16)
                             x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
@@ -1135,43 +1195,47 @@ class MXFP8MultiRowTCGemvKernel:
                         if cutlass.const_expr(self.rhs_prefetch_ready and pstep == 0):
                             pa_words = pre_pa
                             pb_words = pre_pb
-                            sa = _ue8m0_to_bf16x2_sm120(pre_sa_u8)
-                            sb = _ue8m0_to_bf16x2_sm120(pre_sb_u8)
+                            sa = _ue8m0_to_bf16x2(pre_sa_u8, sm8x=self.sm8x)
+                            sb = _ue8m0_to_bf16x2(pre_sb_u8, sm8x=self.sm8x)
                         else:
                             pa_words = _load_weight_v8_u32_checked(
                                 w_base,
                                 w_base + Int64(row_a) * Int64(self.k) + w_off,
                                 self.use_pdl,
+                                sm8x=self.sm8x,
                             )
                             pb_words = _load_weight_v8_u32_checked(
                                 w_base,
                                 w_base + Int64(row_b) * Int64(self.k) + w_off,
                                 self.use_pdl,
+                                sm8x=self.sm8x,
                             )
-                            sa = _ue8m0_to_bf16x2_sm120(
+                            sa = _ue8m0_to_bf16x2(
                                 _load_u8(
                                     s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
                                     self.use_pdl,
-                                )
+                                ),
+                                sm8x=self.sm8x,
                             )
-                            sb = _ue8m0_to_bf16x2_sm120(
+                            sb = _ue8m0_to_bf16x2(
                                 _load_u8(
                                     s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
                                     self.use_pdl,
-                                )
+                                ),
+                                sm8x=self.sm8x,
                             )
                         for quarter in cutlass.range_constexpr(4):
-                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pa_words[quarter * 2], sa
+                            wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2(
+                                pa_words[quarter * 2], sa, sm8x=self.sm8x
                             )
-                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pa_words[quarter * 2 + 1], sa
+                            wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2(
+                                pa_words[quarter * 2 + 1], sa, sm8x=self.sm8x
                             )
-                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pb_words[quarter * 2], sb
+                            wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2(
+                                pb_words[quarter * 2], sb, sm8x=self.sm8x
                             )
-                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                                pb_words[quarter * 2 + 1], sb
+                            wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2(
+                                pb_words[quarter * 2 + 1], sb, sm8x=self.sm8x
                             )
                             h_off = x_off + Int64(quarter * 16)
                             for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -1232,30 +1296,40 @@ class MXFP8MultiRowTCGemvKernel:
                         self.use_pdl,
                         tail_l2_policy,
                     )
-                    sa = _ue8m0_to_bf16x2_sm120(
+                    sa = _ue8m0_to_bf16x2(
                         _load_u8(
                             s_base + _f8_128x4_offset(row_a, g, self.k_blocks4),
                             self.use_pdl,
-                        )
+                        ),
+                        sm8x=self.sm8x,
                     )
-                    sb = _ue8m0_to_bf16x2_sm120(
+                    sb = _ue8m0_to_bf16x2(
                         _load_u8(
                             s_base + _f8_128x4_offset(row_b, g, self.k_blocks4),
                             self.use_pdl,
-                        )
+                        ),
+                        sm8x=self.sm8x,
                     )
                     for half in cutlass.range_constexpr(2):
-                        wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pa0 if cutlass.const_expr(half == 0) else pa2, sa
+                        wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2(
+                            pa0 if cutlass.const_expr(half == 0) else pa2,
+                            sa,
+                            sm8x=self.sm8x,
                         )
-                        wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pa1 if cutlass.const_expr(half == 0) else pa3, sa
+                        wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2(
+                            pa1 if cutlass.const_expr(half == 0) else pa3,
+                            sa,
+                            sm8x=self.sm8x,
                         )
-                        wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pb0 if cutlass.const_expr(half == 0) else pb2, sb
+                        wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2(
+                            pb0 if cutlass.const_expr(half == 0) else pb2,
+                            sb,
+                            sm8x=self.sm8x,
                         )
-                        wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                            pb1 if cutlass.const_expr(half == 0) else pb3, sb
+                        wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2(
+                            pb1 if cutlass.const_expr(half == 0) else pb3,
+                            sb,
+                            sm8x=self.sm8x,
                         )
                         h_off = x_off + Int64(half * 16)
                         for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -1344,29 +1418,33 @@ class MXFP8MultiRowTCGemvKernel:
                     self.use_pdl,
                     nt2_l2_policy,
                 )
-                sa0 = _ue8m0_to_bf16x2_sm120(
+                sa0 = _ue8m0_to_bf16x2(
                     _load_u8(
                         s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4),
                         self.use_pdl,
-                    )
+                    ),
+                    sm8x=self.sm8x,
                 )
-                sb0 = _ue8m0_to_bf16x2_sm120(
+                sb0 = _ue8m0_to_bf16x2(
                     _load_u8(
                         s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4),
                         self.use_pdl,
-                    )
+                    ),
+                    sm8x=self.sm8x,
                 )
-                sa1 = _ue8m0_to_bf16x2_sm120(
+                sa1 = _ue8m0_to_bf16x2(
                     _load_u8(
                         s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4),
                         self.use_pdl,
-                    )
+                    ),
+                    sm8x=self.sm8x,
                 )
-                sb1 = _ue8m0_to_bf16x2_sm120(
+                sb1 = _ue8m0_to_bf16x2(
                     _load_u8(
                         s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4),
                         self.use_pdl,
-                    )
+                    ),
+                    sm8x=self.sm8x,
                 )
                 for half in cutlass.range_constexpr(2):
                     h_off = x_off + Int64(half * 16)
@@ -1388,17 +1466,25 @@ class MXFP8MultiRowTCGemvKernel:
                             x3,
                         )
                     # N-tile 0
-                    wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pa0 if cutlass.const_expr(half == 0) else pa2, sa0
+                    wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2(
+                        pa0 if cutlass.const_expr(half == 0) else pa2,
+                        sa0,
+                        sm8x=self.sm8x,
                     )
-                    wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pa1 if cutlass.const_expr(half == 0) else pa3, sa0
+                    wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2(
+                        pa1 if cutlass.const_expr(half == 0) else pa3,
+                        sa0,
+                        sm8x=self.sm8x,
                     )
-                    wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pb0 if cutlass.const_expr(half == 0) else pb2, sb0
+                    wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2(
+                        pb0 if cutlass.const_expr(half == 0) else pb2,
+                        sb0,
+                        sm8x=self.sm8x,
                     )
-                    wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pb1 if cutlass.const_expr(half == 0) else pb3, sb0
+                    wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2(
+                        pb1 if cutlass.const_expr(half == 0) else pb3,
+                        sb0,
+                        sm8x=self.sm8x,
                     )
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
@@ -1432,17 +1518,25 @@ class MXFP8MultiRowTCGemvKernel:
                             a3,
                         )
                     # N-tile 1
-                    wc0, wc1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pc0 if cutlass.const_expr(half == 0) else pc2, sa1
+                    wc0, wc1 = _e4m3x4_scaled_to_bf16x2x2(
+                        pc0 if cutlass.const_expr(half == 0) else pc2,
+                        sa1,
+                        sm8x=self.sm8x,
                     )
-                    wc2, wc3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pc1 if cutlass.const_expr(half == 0) else pc3, sa1
+                    wc2, wc3 = _e4m3x4_scaled_to_bf16x2x2(
+                        pc1 if cutlass.const_expr(half == 0) else pc3,
+                        sa1,
+                        sm8x=self.sm8x,
                     )
-                    wd0, wd1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pd0 if cutlass.const_expr(half == 0) else pd2, sb1
+                    wd0, wd1 = _e4m3x4_scaled_to_bf16x2x2(
+                        pd0 if cutlass.const_expr(half == 0) else pd2,
+                        sb1,
+                        sm8x=self.sm8x,
                     )
-                    wd2, wd3 = _e4m3x4_scaled_to_bf16x2x2_sm120(
-                        pd1 if cutlass.const_expr(half == 0) else pd3, sb1
+                    wd2, wd3 = _e4m3x4_scaled_to_bf16x2x2(
+                        pd1 if cutlass.const_expr(half == 0) else pd3,
+                        sb1,
+                        sm8x=self.sm8x,
                     )
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
@@ -1758,11 +1852,12 @@ def _compile_mxfp8_tc_gemv_cached(
     active_k = mxfp8_tc_gemv_active_k(in_features, padded_k)
     eff_warps = effective_mxfp8_tc_gemv_warps(active_k, split_k, warps)
     n_per_cta = int(n_per_cta)
-    use_pdl = bool(use_pdl)
+    sm8x = is_sm8x_target(ordinal)
+    use_pdl = bool(use_pdl) and not sm8x
     if type(rhs_prefetch_ready) is not bool:
         raise TypeError("rhs_prefetch_ready must be a boolean")
     rhs_prefetch_ready = rhs_prefetch_ready and use_pdl
-    use_dsmem = bool(use_dsmem)
+    use_dsmem = bool(use_dsmem) and not sm8x
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
         in_features,
@@ -1774,6 +1869,7 @@ def _compile_mxfp8_tc_gemv_cached(
         use_pdl=use_pdl,
         rhs_prefetch_ready=rhs_prefetch_ready,
         use_dsmem=use_dsmem,
+        sm8x=sm8x,
     )
     key = (
         int(n),
@@ -1787,6 +1883,8 @@ def _compile_mxfp8_tc_gemv_cached(
         rhs_prefetch_ready,
         use_dsmem,
     )
+    if sm8x:
+        key = (*key, "sm8x")
     w_align = 32 if (kernel.pair_steps > 0 and max_m_tiles == 1) else 16
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1975,16 +2073,23 @@ def compile_mxfp8_tc_gemv(
     use_dsmem: bool | None = None,
 ):
     """Compile MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
-    resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
-        if use_pdl is None
-        else bool(use_pdl)
-    )
+    sm8x = is_sm8x_target(ordinal)
+    if sm8x:
+        # SM8x has neither programmatic dependent launch nor cluster DSMEM.
+        resolved_pdl = False
+    else:
+        resolved_pdl = (
+            sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
+            if use_pdl is None
+            else bool(use_pdl)
+        )
     if type(rhs_prefetch_ready) is not bool:
         raise TypeError("rhs_prefetch_ready must be a boolean")
     resolved_rhs_prefetch = rhs_prefetch_ready and resolved_pdl
     auto_dsmem = use_dsmem is None
-    if auto_dsmem:
+    if sm8x:
+        resolved_dsmem = False
+    elif auto_dsmem:
         resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
             ordinal,
             n,
@@ -2084,11 +2189,12 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     n_per_cta = int(n_per_cta)
     head_dim = int(head_dim)
     rope_dim = int(rope_dim)
-    use_pdl = bool(use_pdl)
+    sm8x = is_sm8x_target(ordinal)
+    use_pdl = bool(use_pdl) and not sm8x
     if type(rhs_prefetch_ready) is not bool:
         raise TypeError("rhs_prefetch_ready must be a boolean")
     rhs_prefetch_ready = rhs_prefetch_ready and use_pdl
-    use_dsmem = bool(use_dsmem)
+    use_dsmem = bool(use_dsmem) and not sm8x
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
         in_features,
@@ -2102,6 +2208,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         use_pdl=use_pdl,
         rhs_prefetch_ready=rhs_prefetch_ready,
         use_dsmem=use_dsmem,
+        sm8x=sm8x,
     )
     key = (
         int(n),
@@ -2117,6 +2224,8 @@ def _compile_mxfp8_tc_gemv_rope_cached(
         rhs_prefetch_ready,
         use_dsmem,
     )
+    if sm8x:
+        key = (*key, "sm8x")
     w_align = 32 if (kernel.pair_steps > 0 and max_m_tiles == 1) else 16
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -2281,16 +2390,23 @@ def compile_mxfp8_tc_gemv_rope(
     use_dsmem: bool | None = None,
 ):
     """Compile fused-RoPE MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
-    resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
-        if use_pdl is None
-        else bool(use_pdl)
-    )
+    sm8x = is_sm8x_target(ordinal)
+    if sm8x:
+        # SM8x has neither programmatic dependent launch nor cluster DSMEM.
+        resolved_pdl = False
+    else:
+        resolved_pdl = (
+            sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL")
+            if use_pdl is None
+            else bool(use_pdl)
+        )
     if type(rhs_prefetch_ready) is not bool:
         raise TypeError("rhs_prefetch_ready must be a boolean")
     resolved_rhs_prefetch = rhs_prefetch_ready and resolved_pdl
     auto_dsmem = use_dsmem is None
-    if auto_dsmem:
+    if sm8x:
+        resolved_dsmem = False
+    elif auto_dsmem:
         resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
             ordinal,
             n,

@@ -365,7 +365,11 @@ def _validate_query(query, device):
             and query.out_features % 8 == 0
             and query.source_aligned
         )
-        dev_ok = device is None or device.compute_capability in ((12, 0), (12, 1))
+        dev_ok = (
+            device is None
+            or device.compute_capability in ((12, 0), (12, 1))
+            or _is_sm8x_device(device)
+        )
         if not (geom_ok and dev_ok):
             raise ValueError(
                 "MXFP4 A16 execution requires an eligible SM120/SM121 TC-GEMV shape"
@@ -861,7 +865,63 @@ def _nrv3_tc_gemv_default_config(query, device=None):
     )
 
 
+def _is_sm8x_device(device) -> bool:
+    return device is not None and device.compute_capability[0] == 8
+
+
+def sm8x_gemm_eligible(query, device) -> bool:
+    """True when SM8x (Ampere/Ada) cp.async INT8/BF16 GEMM can serve ``query``."""
+    if (
+        not _is_sm8x_device(device)
+        or query.recipe not in ("q8_0", "mxfp4", "nvfp4", "mxfp8")
+        or query.activation_mode not in ("auto", "a16")
+        or query.source_activation != "identity"
+        or not query.source_contiguous
+        or not query.source_aligned
+        or query.in_features != query.padded_in_features
+        or query.padded_in_features <= 0
+        or query.padded_in_features % 64 != 0
+        or query.out_features <= 0
+    ):
+        return False
+    if query.recipe == "q8_0" and query.out_features % 8 != 0:
+        return False
+    if query.workspace_nbytes is not None:
+        from ._sm8x_int8_gemm import sm8x_gemm_workspace_bytes
+
+        needed = sm8x_gemm_workspace_bytes(
+            query.recipe, query.num_tokens, query.padded_in_features
+        )
+        if query.workspace_nbytes < needed:
+            return False
+    return True
+
+
+def _sm8x_gemm_default_config() -> BlockscaledConfig:
+    return BlockscaledConfig(
+        mode="a16",
+        tile_m=64,
+        tile_n=128,
+        tile_k=64,
+        split_k=1,
+        mma_warps=8,
+        a16_backend="sm8x_gemm",
+    )
+
+
 def _default_config(query, device):
+    if _is_sm8x_device(device) and query.recipe in ("q8_0", "mxfp4", "nvfp4", "mxfp8"):
+        if query.num_tokens <= 32:
+            if query.recipe == "q8_0" and q8_0_a16_tc_gemv_eligible(query, device):
+                return _q8_0_tc_gemv_default_config(query, device)
+            if query.recipe in ("mxfp4", "nvfp4") and nvfp4_a16_tc_gemv_eligible(
+                query, device
+            ):
+                return _nvfp4_tc_gemv_default_config(query, device)
+            if query.recipe == "mxfp8" and mxfp8_a16_tc_gemv_eligible(query, device):
+                return _tc_gemv_default_config(query, device)
+        if sm8x_gemm_eligible(query, device):
+            return _sm8x_gemm_default_config()
     if query.activation_mode == "quantized":
         return BlockscaledConfig(mode="quantized")
     if query.recipe == "mxfp4":
@@ -1161,7 +1221,7 @@ def mxfp8_a16_tc_gemv_eligible(query, device):
 
     return (
         device is not None
-        and device.compute_capability in ((12, 0), (12, 1))
+        and (device.compute_capability in ((12, 0), (12, 1)) or _is_sm8x_device(device))
         and query.recipe == "mxfp8"
         and query.num_tokens <= MXFP8_TC_GEMV_MAX_ROWS
         # The extended row capacity is qualified for contiguous activations.
@@ -1244,7 +1304,7 @@ def nvfp4_a16_tc_gemv_eligible(query, device):
     max_rows = nvfp4_tc_gemv_max_rows()
     return (
         device is not None
-        and device.compute_capability in ((12, 0), (12, 1))
+        and (device.compute_capability in ((12, 0), (12, 1)) or _is_sm8x_device(device))
         and query.recipe in ("nvfp4", "mxfp4")
         and query.num_tokens <= max_rows
         and (query.num_tokens <= 32 or query.out_features >= 1024)
@@ -1307,7 +1367,7 @@ def q8_0_a16_tc_gemv_eligible(query, device):
 
     return (
         device is not None
-        and device.compute_capability in ((12, 0), (12, 1))
+        and (device.compute_capability in ((12, 0), (12, 1)) or _is_sm8x_device(device))
         and query.recipe == "q8_0"
         and query.num_tokens <= Q8_0_TC_GEMV_MAX_ROWS
         and query.in_features == query.padded_in_features
@@ -1463,7 +1523,7 @@ def _validate_config(query, config, device):
     if query.activation_mode != "auto" and config.mode != query.activation_mode:
         raise ValueError("configuration conflicts with caller activation precision")
     if (
-        config.a16_backend not in ("auto", "packed", "tc_gemv")
+        config.a16_backend not in ("auto", "packed", "tc_gemv", "sm8x_gemm")
         or (
             config.a16_backend == "packed"
             and (config.mode != "a16" or query.recipe != "mxfp8")
@@ -1476,14 +1536,37 @@ def _validate_config(query, config, device):
                 not in ("mxfp8", "nvfp4", "mxfp4", "q8_0", *PRQ_DENSE_CODECS)
             )
         )
+        or (
+            config.a16_backend == "sm8x_gemm"
+            and (
+                config.mode != "a16"
+                or query.recipe not in ("mxfp8", "nvfp4", "mxfp4", "q8_0")
+            )
+        )
     ):
         raise ValueError("explicit A16 backend is incompatible with recipe or mode")
     if (
         config.mode == "a16"
         and query.recipe == "mxfp4"
-        and config.a16_backend != "tc_gemv"
+        and config.a16_backend not in ("tc_gemv", "sm8x_gemm")
     ):
         raise ValueError("MXFP4 A16 execution requires the tc_gemv backend")
+    if config.a16_backend == "sm8x_gemm":
+        if not sm8x_gemm_eligible(query, device):
+            raise ValueError("SM8x GEMM backend is ineligible for this query")
+        if (
+            config.tile_m != 64
+            or config.tile_n != 128
+            or config.tile_k != 64
+            or config.split_k != 1
+            or config.mma_warps != 8
+            or config.dense_config is not None
+            or config.tc_gemv_dsmem is not None
+            or config.tc_gemv_evict_ck128 is not None
+            or config.prefill_variant is not None
+        ):
+            raise ValueError("invalid SM8x GEMM configuration")
+        return
     if config.a16_backend == "tc_gemv":
         if query.recipe == "q8_0":
             from ._q8_0_tc_gemv import q8_0_tc_gemv_workspace_bytes
@@ -1901,6 +1984,7 @@ def _tuning_parameters(query, device):
     from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
     expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
+    sm8x_gemm = sm8x_gemm_eligible(query, device)
     mxfp8_tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device)
     nvfp4_tc_gemv = nvfp4_a16_tc_gemv_eligible(query, device)
     q8_tc_gemv = q8_0_a16_tc_gemv_eligible(query, device)
@@ -2148,6 +2232,18 @@ def _tuning_parameters(query, device):
             if race_prefill_variants and _is_128x256_dense(parameters["dense_config"]):
                 return pv in active_prefill_variants
             return pv is None
+        if parameters["a16_backend"] == "sm8x_gemm":
+            return (
+                parameters["tile_m"] == 64
+                and parameters["tile_n"] == 128
+                and parameters["tile_k"] == 64
+                and parameters["split_k"] == 1
+                and parameters["mma_warps"] == 8
+                and parameters["dense_config"] is None
+                and parameters["prefill_variant"] is None
+                and parameters["tc_gemv_dsmem"] is None
+                and parameters["tc_gemv_evict_ck128"] is None
+            )
         if parameters["a16_backend"] == "tc_gemv":
             if mxfp8_tc_gemv or nvfp4_tc_gemv:
                 if not (parameters["tile_m"] == 16 and parameters["tile_k"] == 64):
@@ -2340,6 +2436,8 @@ def _tuning_parameters(query, device):
         )
 
     def row_padding(parameters):
+        if parameters["a16_backend"] == "sm8x_gemm":
+            return True
         return (
             parameters["mode"] != "a16"
             or parameters["tile_m"] <= max(16, query.num_tokens)
@@ -2351,6 +2449,8 @@ def _tuning_parameters(query, device):
         )
 
     def narrow_output(parameters):
+        if parameters["a16_backend"] == "sm8x_gemm":
+            return True
         return (
             parameters["mode"] != "a16"
             or parameters["tile_n"] != 128
@@ -2362,13 +2462,18 @@ def _tuning_parameters(query, device):
         )
 
     def expanded_a16(parameters):
-        return parameters["a16_backend"] in ("auto", "tc_gemv")
+        return parameters["a16_backend"] in ("auto", "tc_gemv", "sm8x_gemm")
 
     def dense_tile_n(parameters):
         dense = parameters["dense_config"]
         return dense is None or dense["tile_n"] != 16
 
     def prefer_tc_gemv(parameters):
+        if sm8x_gemm:
+            return parameters["mode"] == "a16" and parameters["a16_backend"] in (
+                "tc_gemv",
+                "sm8x_gemm",
+            )
         # Single-launch TC-GEMV streams weights directly from DRAM without
         # TMA wave tails or SplitKReduce. MXFP8 retains compact TMA A16 K256
         # candidates across M <= 28 and quantized M64xN64 candidates for wide
@@ -2498,9 +2603,13 @@ def _tuning_parameters(query, device):
         a16_backends = (*a16_backends, "packed")
     if tc_gemv:
         a16_backends = (*a16_backends, "tc_gemv")
+    if sm8x_gemm:
+        a16_backends = ("tc_gemv", "sm8x_gemm") if tc_gemv else ("sm8x_gemm",)
     if query.recipe == "mxfp4":
         quantized_ok = _mxfp4_quantized_ok(query, device)
-        if query.activation_mode == "a16":
+        if sm8x_gemm:
+            mxfp4_modes = ("a16",)
+        elif query.activation_mode == "a16":
             mxfp4_modes = ("a16",)
         elif query.activation_mode == "quantized":
             mxfp4_modes = ("quantized",)
@@ -2632,19 +2741,25 @@ def _tuning_parameters(query, device):
     )
     evict_ck128_values = (None, False, True) if evict_ck128_possible else (None,)
     values = {
-        "mode": mxfp4_modes
+        "mode": ("a16",)
+        if sm8x_gemm
+        else mxfp4_modes
         if query.recipe == "mxfp4"
         else ("a16",)
         if query.recipe in DENSE_BLOCK_CODECS and query.activation_mode == "auto"
         else ("a16", "quantized")
         if query.activation_mode == "auto"
         else (query.activation_mode,),
-        "mma_warps": ((2, 4, 8, 12, 24) if mxfp8_tc_gemv else (2, 4))
+        "mma_warps": (
+            (2, 4, 8, 12, 24)
+            if mxfp8_tc_gemv
+            else ((2, 4, 8) if sm8x_gemm else (2, 4))
+        )
         if query.recipe == "mxfp8"
         else (None, 2, 4, 8, 16)
-        if nvfp4_tc_gemv
+        if (nvfp4_tc_gemv or (sm8x_gemm and query.recipe in ("nvfp4", "mxfp4")))
         else (None, 2, 4, 8, 16)
-        if q8_tc_gemv
+        if (q8_tc_gemv or (sm8x_gemm and query.recipe == "q8_0"))
         else tuple(prq_warp_values)
         if prq_tc_gemv
         else (None,),
@@ -2874,6 +2989,14 @@ def _equivalence(query, device, config):
                 active_k, config.split_k, config.mma_warps or 8
             ),
             "dsmem": config.tc_gemv_dsmem,
+        }
+    if config.a16_backend == "sm8x_gemm":
+        return {
+            "mode": "a16",
+            "backend": "sm8x_gemm",
+            "tile_m": 64,
+            "tile_n": 128,
+            "tile_k": 64,
         }
     if mxfp8_a16_dequant(query, config):
         return {"mode": "a16", "backend": "dequant"}

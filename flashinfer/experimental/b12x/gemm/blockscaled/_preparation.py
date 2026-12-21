@@ -236,6 +236,20 @@ def compile_packed(
                 runtime_int64s=1,
             )
         if config.mode == "a16":
+            if config.a16_backend == "sm8x_gemm":
+                from ._sm8x_int8_gemm import compile_sm8x_gemm
+
+                gemm = compile_sm8x_gemm(
+                    ordinal,
+                    query.recipe,
+                    query.out_features,
+                    query.padded_in_features,
+                    alpha_reciprocal=query.global_scale_kind == "reciprocal",
+                )
+                return {
+                    "gemm": gemm,
+                    **activation_program,
+                }
             if config.a16_backend == "tc_gemv":
                 if query.recipe in ("nvfp4", "mxfp4"):
                     from ._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
@@ -553,6 +567,12 @@ def _streamk_workspace_bytes(query, config, device) -> int:
 
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
+        if config.a16_backend == "sm8x_gemm":
+            from ._sm8x_int8_gemm import sm8x_gemm_workspace_bytes
+
+            return sm8x_gemm_workspace_bytes(
+                query.recipe, query.num_tokens, query.padded_in_features
+            )
         if config.a16_backend == "tc_gemv":
             if query.recipe in ("nvfp4", "mxfp4"):
                 from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
@@ -1066,6 +1086,18 @@ class _PackedExecutionState:
                     source.view(m, q.in_features),
                     weight.t(),
                     out=out.view(m, q.out_features),
+                )
+                return out
+            if config.mode == "a16" and config.a16_backend == "sm8x_gemm":
+                src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
+                self.programs["gemm"](
+                    src_2d,
+                    values,
+                    scale_bytes,
+                    global_scale if nvfp4_weight else None,
+                    out.view(m, q.out_features),
+                    workspace,
+                    cuda_stream_to_int(stream),
                 )
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
