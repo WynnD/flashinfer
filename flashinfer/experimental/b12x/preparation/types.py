@@ -545,6 +545,10 @@ class _Prepared:
     collective_tuning: _CollectiveCalibrationRecord | None = None
     variants: Mapping[int, Plan] | None = None
     scratch: tuple[ScratchBufferSpec, ...] | None = None
+    cache_candidate_program_identity: str | None = None
+    cache_coverage: FrozenMapping | None = None
+    cache_programs: frozenset = frozenset()
+    cache_dependency_configs: tuple[tuple[str, FrozenMapping, FrozenMapping], ...] = ()
     users: list = field(default_factory=list)
     closed: bool = False
 
