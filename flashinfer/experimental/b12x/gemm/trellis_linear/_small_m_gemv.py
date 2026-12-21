@@ -70,7 +70,7 @@ _MAX_SPLIT_K = 12
 def is_small_m_gemv_eligible(query, device) -> bool:
     """Return True when this TrellisQuery should use the fused Ampere/Ada small-M GEMV."""
     cc = getattr(device, "compute_capability", None)
-    if not isinstance(cc, tuple) or len(cc) < 2 or cc >= (9, 0):
+    if not isinstance(cc, tuple) or len(cc) < 2 or cc[0] != 8:
         return False
     return (
         1 <= int(query.max_rows) <= _MAX_SMALL_M_ROWS
