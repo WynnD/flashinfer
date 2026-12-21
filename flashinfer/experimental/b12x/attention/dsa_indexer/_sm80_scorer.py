@@ -150,9 +150,15 @@ class Sm80PagedSupertileKernel:
             if tid < Int32(16):
                 qr = q_base + tid
                 if cutlass.const_expr(self.tile_q == 1):
-                    smem_seq[tid] = Int32(seqlens_per_query[q_base]) if tid == Int32(0) else Int32(0)
+                    smem_seq[tid] = (
+                        Int32(seqlens_per_query[q_base])
+                        if tid == Int32(0)
+                        else Int32(0)
+                    )
                 else:
-                    smem_seq[tid] = Int32(seqlens_per_query[qr]) if qr < rows else Int32(0)
+                    smem_seq[tid] = (
+                        Int32(seqlens_per_query[qr]) if qr < rows else Int32(0)
+                    )
             cute.arch.sync_threads()
 
             max_seq = Int32(0)
@@ -168,7 +174,9 @@ class Sm80PagedSupertileKernel:
                 neg_inf = Float32(-float("inf"))
                 if cutlass.const_expr(self.tile_q == 1):
                     if tid < Int32(64):
-                        self._store_logit(tile_logits, q_base, local_page, tid, num_k_tiles, neg_inf)
+                        self._store_logit(
+                            tile_logits, q_base, local_page, tid, num_k_tiles, neg_inf
+                        )
                 else:
                     for it in cutlass.range_constexpr(8):
                         idx = Int32(it * 128) + tid
@@ -176,7 +184,9 @@ class Sm80PagedSupertileKernel:
                         ki = idx & Int32(63)
                         qr = q_base + qi
                         if qr < rows:
-                            self._store_logit(tile_logits, qr, local_page, ki, num_k_tiles, neg_inf)
+                            self._store_logit(
+                                tile_logits, qr, local_page, ki, num_k_tiles, neg_inf
+                            )
             else:
                 if tid < Int32(64):
                     smem_ks[tid] = Float32(k_scales[phys_page, tid])
@@ -201,7 +211,11 @@ class Sm80PagedSupertileKernel:
                     chunk_id = Int32(c * 128) + tid
                     k_tok = chunk_id >> Int32(3)
                     d_chunk = chunk_id & Int32(7)
-                    g_addr = k_page_addr + Int64(k_tok) * k_tok_stride + Int64(d_chunk * Int32(16))
+                    g_addr = (
+                        k_page_addr
+                        + Int64(k_tok) * k_tok_stride
+                        + Int64(d_chunk * Int32(16))
+                    )
                     x0, x1, x2, x3 = ld_global_nc_v4_u32(g_addr)
                     y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
                     y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
@@ -209,10 +223,18 @@ class Sm80PagedSupertileKernel:
                     y30, y31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x3)
                     s_off = (k_tok * Int32(64) + d_chunk * Int32(8)) * Int32(4)
                     st_shared_v4_u32(smem_k_base + s_off, y00, y01, y10, y11)
-                    st_shared_v4_u32(smem_k_base + s_off + Int32(16), y20, y21, y30, y31)
+                    st_shared_v4_u32(
+                        smem_k_base + s_off + Int32(16), y20, y21, y30, y31
+                    )
 
-                acc0_0 = Float32(0.0); acc0_1 = Float32(0.0); acc0_2 = Float32(0.0); acc0_3 = Float32(0.0)
-                acc1_0 = Float32(0.0); acc1_1 = Float32(0.0); acc1_2 = Float32(0.0); acc1_3 = Float32(0.0)
+                acc0_0 = Float32(0.0)
+                acc0_1 = Float32(0.0)
+                acc0_2 = Float32(0.0)
+                acc0_3 = Float32(0.0)
+                acc1_0 = Float32(0.0)
+                acc1_1 = Float32(0.0)
+                acc1_2 = Float32(0.0)
+                acc1_3 = Float32(0.0)
 
                 q_base_ptr = Int64(q_bytes.iterator.toint())
                 q_row_stride = Int64(q_bytes.stride[0])
@@ -230,22 +252,47 @@ class Sm80PagedSupertileKernel:
                     s_q_off = (qi * Int32(64) + d_chunk * Int32(8)) * Int32(4)
                     qr = q_base + qi
                     if qi < Int32(self.tile_q) and qr < rows:
-                        q_addr = q_base_ptr + Int64(qr) * q_row_stride + Int64(h) * q_head_stride + Int64(d_chunk * Int32(16))
+                        q_addr = (
+                            q_base_ptr
+                            + Int64(qr) * q_row_stride
+                            + Int64(h) * q_head_stride
+                            + Int64(d_chunk * Int32(16))
+                        )
                         qx0, qx1, qx2, qx3 = ld_global_nc_v4_u32(q_addr)
                         qy00, qy01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(qx0)
                         qy10, qy11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(qx1)
                         qy20, qy21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(qx2)
                         qy30, qy31 = fp8x4_e4m3_to_bfloat2x2_native_sm120(qx3)
                         st_shared_v4_u32(smem_q_base + s_q_off, qy00, qy01, qy10, qy11)
-                        st_shared_v4_u32(smem_q_base + s_q_off + Int32(16), qy20, qy21, qy30, qy31)
+                        st_shared_v4_u32(
+                            smem_q_base + s_q_off + Int32(16), qy20, qy21, qy30, qy31
+                        )
                     else:
-                        st_shared_v4_u32(smem_q_base + s_q_off, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
-                        st_shared_v4_u32(smem_q_base + s_q_off + Int32(16), Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                        st_shared_v4_u32(
+                            smem_q_base + s_q_off,
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
+                        st_shared_v4_u32(
+                            smem_q_base + s_q_off + Int32(16),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                            Uint32(0),
+                        )
 
                     cute.arch.sync_threads()
 
-                    d0_0 = Float32(0.0); d0_1 = Float32(0.0); d0_2 = Float32(0.0); d0_3 = Float32(0.0)
-                    d1_0 = Float32(0.0); d1_1 = Float32(0.0); d1_2 = Float32(0.0); d1_3 = Float32(0.0)
+                    d0_0 = Float32(0.0)
+                    d0_1 = Float32(0.0)
+                    d0_2 = Float32(0.0)
+                    d0_3 = Float32(0.0)
+                    d1_0 = Float32(0.0)
+                    d1_1 = Float32(0.0)
+                    d1_2 = Float32(0.0)
+                    d1_3 = Float32(0.0)
                     for k16 in cutlass.range_constexpr(8):
                         k_off = (Int32(k16 * 8) + t4) * Int32(4)
                         a0 = ld_shared_u32(q_m0_base + k_off)
@@ -266,16 +313,28 @@ class Sm80PagedSupertileKernel:
                         )
 
                     w0 = smem_w[gid, Int32(h)]
-                    w1 = smem_w[gid + Int32(8), Int32(h)] if cutlass.const_expr(self.tile_q > 8) else Float32(0.0)
+                    w1 = (
+                        smem_w[gid + Int32(8), Int32(h)]
+                        if cutlass.const_expr(self.tile_q > 8)
+                        else Float32(0.0)
+                    )
                     zero = Float32(0.0)
-                    if d0_0 > zero: acc0_0 = acc0_0 + w0 * d0_0
-                    if d0_1 > zero: acc0_1 = acc0_1 + w0 * d0_1
-                    if d0_2 > zero: acc0_2 = acc0_2 + w1 * d0_2
-                    if d0_3 > zero: acc0_3 = acc0_3 + w1 * d0_3
-                    if d1_0 > zero: acc1_0 = acc1_0 + w0 * d1_0
-                    if d1_1 > zero: acc1_1 = acc1_1 + w0 * d1_1
-                    if d1_2 > zero: acc1_2 = acc1_2 + w1 * d1_2
-                    if d1_3 > zero: acc1_3 = acc1_3 + w1 * d1_3
+                    if d0_0 > zero:
+                        acc0_0 = acc0_0 + w0 * d0_0
+                    if d0_1 > zero:
+                        acc0_1 = acc0_1 + w0 * d0_1
+                    if d0_2 > zero:
+                        acc0_2 = acc0_2 + w1 * d0_2
+                    if d0_3 > zero:
+                        acc0_3 = acc0_3 + w1 * d0_3
+                    if d1_0 > zero:
+                        acc1_0 = acc1_0 + w0 * d1_0
+                    if d1_1 > zero:
+                        acc1_1 = acc1_1 + w0 * d1_1
+                    if d1_2 > zero:
+                        acc1_2 = acc1_2 + w1 * d1_2
+                    if d1_3 > zero:
+                        acc1_3 = acc1_3 + w1 * d1_3
 
                     if cutlass.const_expr(h + 1 < self.num_heads):
                         cute.arch.sync_threads()
@@ -293,16 +352,80 @@ class Sm80PagedSupertileKernel:
                 qr0 = q_base + gid
                 if gid < Int32(self.tile_q) and qr0 < rows:
                     seq0 = smem_seq[gid]
-                    self._store_logit(tile_logits, qr0, local_page, k0, num_k_tiles, acc0_0 * ks0 if (global_token_base + k0) < seq0 else neg_inf)
-                    self._store_logit(tile_logits, qr0, local_page, k1, num_k_tiles, acc0_1 * ks1 if (global_token_base + k1) < seq0 else neg_inf)
-                    self._store_logit(tile_logits, qr0, local_page, k2, num_k_tiles, acc1_0 * ks2 if (global_token_base + k2) < seq0 else neg_inf)
-                    self._store_logit(tile_logits, qr0, local_page, k3, num_k_tiles, acc1_1 * ks3 if (global_token_base + k3) < seq0 else neg_inf)
+                    self._store_logit(
+                        tile_logits,
+                        qr0,
+                        local_page,
+                        k0,
+                        num_k_tiles,
+                        acc0_0 * ks0 if (global_token_base + k0) < seq0 else neg_inf,
+                    )
+                    self._store_logit(
+                        tile_logits,
+                        qr0,
+                        local_page,
+                        k1,
+                        num_k_tiles,
+                        acc0_1 * ks1 if (global_token_base + k1) < seq0 else neg_inf,
+                    )
+                    self._store_logit(
+                        tile_logits,
+                        qr0,
+                        local_page,
+                        k2,
+                        num_k_tiles,
+                        acc1_0 * ks2 if (global_token_base + k2) < seq0 else neg_inf,
+                    )
+                    self._store_logit(
+                        tile_logits,
+                        qr0,
+                        local_page,
+                        k3,
+                        num_k_tiles,
+                        acc1_1 * ks3 if (global_token_base + k3) < seq0 else neg_inf,
+                    )
 
                 if cutlass.const_expr(self.tile_q > 8):
                     qr1 = q_base + gid + Int32(8)
                     if qr1 < rows:
                         seq1 = smem_seq[gid + Int32(8)]
-                        self._store_logit(tile_logits, qr1, local_page, k0, num_k_tiles, acc0_2 * ks0 if (global_token_base + k0) < seq1 else neg_inf)
-                        self._store_logit(tile_logits, qr1, local_page, k1, num_k_tiles, acc0_3 * ks1 if (global_token_base + k1) < seq1 else neg_inf)
-                        self._store_logit(tile_logits, qr1, local_page, k2, num_k_tiles, acc1_2 * ks2 if (global_token_base + k2) < seq1 else neg_inf)
-                        self._store_logit(tile_logits, qr1, local_page, k3, num_k_tiles, acc1_3 * ks3 if (global_token_base + k3) < seq1 else neg_inf)
+                        self._store_logit(
+                            tile_logits,
+                            qr1,
+                            local_page,
+                            k0,
+                            num_k_tiles,
+                            acc0_2 * ks0
+                            if (global_token_base + k0) < seq1
+                            else neg_inf,
+                        )
+                        self._store_logit(
+                            tile_logits,
+                            qr1,
+                            local_page,
+                            k1,
+                            num_k_tiles,
+                            acc0_3 * ks1
+                            if (global_token_base + k1) < seq1
+                            else neg_inf,
+                        )
+                        self._store_logit(
+                            tile_logits,
+                            qr1,
+                            local_page,
+                            k2,
+                            num_k_tiles,
+                            acc1_2 * ks2
+                            if (global_token_base + k2) < seq1
+                            else neg_inf,
+                        )
+                        self._store_logit(
+                            tile_logits,
+                            qr1,
+                            local_page,
+                            k3,
+                            num_k_tiles,
+                            acc1_3 * ks3
+                            if (global_token_base + k3) < seq1
+                            else neg_inf,
+                        )

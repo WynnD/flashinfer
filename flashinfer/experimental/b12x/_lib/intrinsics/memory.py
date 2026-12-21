@@ -549,8 +549,6 @@ def ld_global_nc_evict_v4_u32(
     )
 
 
-
-
 def _supports_v8_global_load() -> bool:
     """Return whether the active compile target supports SM100+ 256-bit v8 global loads."""
     from b12x._lib.compiler import _device_arch_key
@@ -2080,9 +2078,11 @@ def ld_global_nc_noalloc_evict_first_v8_b32(
             ip=ip,
         )
         return tuple(
-            Uint32(llvm.extractvalue(T.i32(), res_lo, [i], loc=loc, ip=ip)) for i in range(4)
+            Uint32(llvm.extractvalue(T.i32(), res_lo, [i], loc=loc, ip=ip))
+            for i in range(4)
         ) + tuple(
-            Uint32(llvm.extractvalue(T.i32(), res_hi, [i], loc=loc, ip=ip)) for i in range(4)
+            Uint32(llvm.extractvalue(T.i32(), res_hi, [i], loc=loc, ip=ip))
+            for i in range(4)
         )
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),

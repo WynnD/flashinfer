@@ -134,9 +134,11 @@ def _ld_global_nc_noalloc_evict_first_v8_f32(ptr: Int64, *, loc=None, ip=None):
             ip=ip,
         )
         return tuple(
-            Float32(llvm.extractvalue(T.f32(), res_lo, [i], loc=loc, ip=ip)) for i in range(4)
+            Float32(llvm.extractvalue(T.f32(), res_lo, [i], loc=loc, ip=ip))
+            for i in range(4)
         ) + tuple(
-            Float32(llvm.extractvalue(T.f32(), res_hi, [i], loc=loc, ip=ip)) for i in range(4)
+            Float32(llvm.extractvalue(T.f32(), res_hi, [i], loc=loc, ip=ip))
+            for i in range(4)
         )
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32()] * 8),

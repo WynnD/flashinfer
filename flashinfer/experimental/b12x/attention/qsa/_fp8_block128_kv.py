@@ -29,7 +29,6 @@ _FP8_E4M3_MAX = 448.0
 _FP32_MAX = float(torch.finfo(torch.float32).max)
 
 
-
 @triton.jit
 def _f32_to_e4m3fn_u8(val):
     """Software FP32 -> FP8 E4M3FN (uint8) with round-to-nearest-even for SM80/SM86."""
@@ -67,6 +66,7 @@ def _f32_to_e4m3fn_u8(val):
 
 def _needs_software_fp8(device=None) -> bool:
     from b12x._lib.compiler import _device_arch_key
+
     ordinal = None
     if isinstance(device, torch.device) and device.type == "cuda":
         ordinal = device.index
@@ -213,7 +213,9 @@ def _write_fp8_block128_kv_kernel(
         tl.store(v_scale_base + group, scale)
 
 
-register_native_triton_jit(_f32_to_e4m3fn_u8, _max_propagate_nan, _write_fp8_block128_kv_kernel)
+register_native_triton_jit(
+    _f32_to_e4m3fn_u8, _max_propagate_nan, _write_fp8_block128_kv_kernel
+)
 
 
 def _kernel_args(

@@ -196,8 +196,7 @@ def _device_supports_tma(device) -> bool:
 def _prefill_eligible(query, device=None):
     return (
         _device_supports_tma(device)
-        and
-        query.bias_dtype is None
+        and query.bias_dtype is None
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features % 64 == 0
         and query.source_contiguous

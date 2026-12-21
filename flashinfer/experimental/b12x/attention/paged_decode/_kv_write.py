@@ -269,6 +269,7 @@ class PagedKVWriteKernel:
                     )
         cute.arch.sync_threads()
         from b12x._lib.utils.pdl import supports_pdl
+
         if cutlass.const_expr(supports_pdl()):
             cute.arch.griddepcontrol_launch_dependents()
 

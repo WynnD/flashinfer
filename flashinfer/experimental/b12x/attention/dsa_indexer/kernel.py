@@ -2942,9 +2942,13 @@ def _run_paged_tiled_logits_kernel_common(
         else max(1, int(persistent_ctas))
     )
     from b12x._lib.utils.pdl import supports_pdl as _supports_pdl
+
     if not _supports_pdl():
         from b12x.attention.dsa_indexer._sm80_scorer import Sm80PagedSupertileKernel
-        shared_pt = int(real_page_table.shape[0]) == 1 or int(real_page_table.stride(0)) == 0
+
+        shared_pt = (
+            int(real_page_table.shape[0]) == 1 or int(real_page_table.stride(0)) == 0
+        )
         kernel = Sm80PagedSupertileKernel(
             q_fp8.shape[1],
             int(tile_block_q),

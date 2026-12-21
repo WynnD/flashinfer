@@ -6,7 +6,6 @@ import triton
 import triton.language as tl
 
 
-
 @triton.jit
 def _f32_to_e4m3fn_u8(x):
     """Exact IEEE FP32 (clamped to [-448, 448]) -> FP8 E4M3FN uint8 with round-to-nearest-even."""
@@ -143,7 +142,11 @@ def _write_pool(
     k_offsets = page_bytes + offset * HEAD_DIM + dim.to(tl.int64)
     scale_byte_offset = page_bytes + PAGE_SIZE * HEAD_DIM + offset * 4
     if STORE_U8:
-        tl.store(cache_fp8 + k_offsets, _f32_to_e4m3fn_u8(quantized), mask=dim_mask & write_mask)
+        tl.store(
+            cache_fp8 + k_offsets,
+            _f32_to_e4m3fn_u8(quantized),
+            mask=dim_mask & write_mask,
+        )
     else:
         tl.store(cache_fp8 + k_offsets, quantized, mask=dim_mask & write_mask)
     tl.store(cache_fp32 + scale_byte_offset // 4, scale, mask=write_mask)

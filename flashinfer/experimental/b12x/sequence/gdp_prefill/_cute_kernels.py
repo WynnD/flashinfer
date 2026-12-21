@@ -134,12 +134,16 @@ def _cp_async_wait_all(*, loc=None, ip=None):
         ip=ip,
     )
 
+
 @dsl_user_op
 def _mbarrier_init_sm80(mbar_addr: Int32, count: Int32, *, loc=None, ip=None):
     """SM80+ mbarrier.init.shared.b64."""
     llvm.inline_asm(
         None,
-        [Int32(mbar_addr).ir_value(loc=loc, ip=ip), Int32(count).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(mbar_addr).ir_value(loc=loc, ip=ip),
+            Int32(count).ir_value(loc=loc, ip=ip),
+        ],
         "mbarrier.init.shared.b64 [$0], $1;",
         "r,r",
         has_side_effects=True,
@@ -167,11 +171,16 @@ def _mbarrier_arrive_sm80(mbar_addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _mbarrier_try_wait_sm80(mbar_addr: Int32, phase: Int32, *, loc=None, ip=None) -> Int32:
+def _mbarrier_try_wait_sm80(
+    mbar_addr: Int32, phase: Int32, *, loc=None, ip=None
+) -> Int32:
     """SM80+ mbarrier.try_wait.parity.shared.b64 returning 1 when complete, 0 otherwise."""
     res = llvm.inline_asm(
         T.i32(),
-        [Int32(mbar_addr).ir_value(loc=loc, ip=ip), Int32(phase).ir_value(loc=loc, ip=ip)],
+        [
+            Int32(mbar_addr).ir_value(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
         "{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [$1], $2; selp.s32 $0, 1, 0, p; }",
         "=r,r,r",
         has_side_effects=True,
@@ -1619,10 +1628,16 @@ class _RecurrenceKernel:
             for stage_idx in cutlass.range_constexpr(self.stages):
                 if cutlass.const_expr(supports_pdl()):
                     cute.arch.mbarrier_init(full_bar + stage_idx, Int32(33))
-                    cute.arch.mbarrier_init(empty_bar + stage_idx, Int32(self.mma_warps))
+                    cute.arch.mbarrier_init(
+                        empty_bar + stage_idx, Int32(self.mma_warps)
+                    )
                 else:
-                    _mbarrier_init_sm80(shared_ptr_to_u32(full_bar + stage_idx), Int32(33))
-                    _mbarrier_init_sm80(shared_ptr_to_u32(empty_bar + stage_idx), Int32(self.mma_warps))
+                    _mbarrier_init_sm80(
+                        shared_ptr_to_u32(full_bar + stage_idx), Int32(33)
+                    )
+                    _mbarrier_init_sm80(
+                        shared_ptr_to_u32(empty_bar + stage_idx), Int32(self.mma_warps)
+                    )
         if cutlass.const_expr(supports_pdl()):
             cute.arch.mbarrier_init_fence()
         if rank >= Int32(0):
@@ -1678,7 +1693,9 @@ class _RecurrenceKernel:
                         if cutlass.const_expr(supports_pdl()):
                             cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
                         else:
-                            while _mbarrier_try_wait_sm80(shared_ptr_to_u32(empty_bar + stage), prod_phase) == Int32(0):
+                            while _mbarrier_try_wait_sm80(
+                                shared_ptr_to_u32(empty_bar + stage), prod_phase
+                            ) == Int32(0):
                                 pass
                     cute.arch.sync_warp()
                     token_base = start + local * Int32(CHUNK_TOKENS)
@@ -1775,7 +1792,9 @@ class _RecurrenceKernel:
                     if cutlass.const_expr(supports_pdl()):
                         cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
                     else:
-                        while _mbarrier_try_wait_sm80(shared_ptr_to_u32(full_bar + stage), cons_phase) == Int32(0):
+                        while _mbarrier_try_wait_sm80(
+                            shared_ptr_to_u32(full_bar + stage), cons_phase
+                        ) == Int32(0):
                             pass
 
                     stage_addr = stage_base + stage * Int32(self.stage_bytes)
@@ -2022,14 +2041,52 @@ class _RecurrenceKernel:
                                 sm80_base = v_addr + group * Int32(512)
                                 pair_r = (lane & Int32(3)) * Int32(2)
                                 col_g = lane >> Int32(2)
-                                _st_shared_bf16(sm80_base + pair_r * Int32(32) + col_g * Int32(2), BFloat16(parts[0, 0]))
-                                _st_shared_bf16(sm80_base + (pair_r + Int32(1)) * Int32(32) + col_g * Int32(2), BFloat16(parts[0, 1]))
-                                _st_shared_bf16(sm80_base + pair_r * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[0, 2]))
-                                _st_shared_bf16(sm80_base + (pair_r + Int32(1)) * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[0, 3]))
-                                _st_shared_bf16(sm80_base + (pair_r + Int32(8)) * Int32(32) + col_g * Int32(2), BFloat16(parts[1, 0]))
-                                _st_shared_bf16(sm80_base + (pair_r + Int32(9)) * Int32(32) + col_g * Int32(2), BFloat16(parts[1, 1]))
-                                _st_shared_bf16(sm80_base + (pair_r + Int32(8)) * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[1, 2]))
-                                _st_shared_bf16(sm80_base + (pair_r + Int32(9)) * Int32(32) + (col_g + Int32(8)) * Int32(2), BFloat16(parts[1, 3]))
+                                _st_shared_bf16(
+                                    sm80_base + pair_r * Int32(32) + col_g * Int32(2),
+                                    BFloat16(parts[0, 0]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + (pair_r + Int32(1)) * Int32(32)
+                                    + col_g * Int32(2),
+                                    BFloat16(parts[0, 1]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + pair_r * Int32(32)
+                                    + (col_g + Int32(8)) * Int32(2),
+                                    BFloat16(parts[0, 2]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + (pair_r + Int32(1)) * Int32(32)
+                                    + (col_g + Int32(8)) * Int32(2),
+                                    BFloat16(parts[0, 3]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + (pair_r + Int32(8)) * Int32(32)
+                                    + col_g * Int32(2),
+                                    BFloat16(parts[1, 0]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + (pair_r + Int32(9)) * Int32(32)
+                                    + col_g * Int32(2),
+                                    BFloat16(parts[1, 1]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + (pair_r + Int32(8)) * Int32(32)
+                                    + (col_g + Int32(8)) * Int32(2),
+                                    BFloat16(parts[1, 2]),
+                                )
+                                _st_shared_bf16(
+                                    sm80_base
+                                    + (pair_r + Int32(9)) * Int32(32)
+                                    + (col_g + Int32(8)) * Int32(2),
+                                    BFloat16(parts[1, 3]),
+                                )
                             cute.arch.sync_warp()
                             store_row = lane >> Int32(1)
                             store_chunk = group * Int32(2) + (lane & Int32(1))

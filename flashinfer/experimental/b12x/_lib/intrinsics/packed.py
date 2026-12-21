@@ -172,8 +172,6 @@ def half2_to_float2_scaled(
 # =============================================================================
 
 
-
-
 def _supports_sm90_bf16x2_alu() -> bool:
     """Return whether the active compile target supports SM90+ packed bf16x2 ALU instructions."""
     from b12x._lib.compiler import _device_arch_key
@@ -187,7 +185,11 @@ def _supports_sm90_bf16x2_alu() -> bool:
 @dsl_user_op
 def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Multiply two BFloat2 values element-wise: (a.x*b.x, a.y*b.y)."""
-    ptx = "mul.bf16x2 $0, $1, $2;" if _supports_sm90_bf16x2_alu() else '\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            mul.rn.f32 r0, fa0, fb0;\n            mul.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        '
+    ptx = (
+        "mul.bf16x2 $0, $1, $2;"
+        if _supports_sm90_bf16x2_alu()
+        else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            mul.rn.f32 r0, fa0, fb0;\n            mul.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -366,7 +368,11 @@ def cvt_bf16x2x2_to_e4m3x4(lo: Uint32, hi: Uint32, *, loc=None, ip=None) -> Uint
 @dsl_user_op
 def bfloat2_add(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two BFloat2 values element-wise: (a.x+b.x, a.y+b.y)."""
-    ptx = "add.bf16x2 $0, $1, $2;" if _supports_sm90_bf16x2_alu() else '\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            add.rn.f32 r0, fa0, fb0;\n            add.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        '
+    ptx = (
+        "add.bf16x2 $0, $1, $2;"
+        if _supports_sm90_bf16x2_alu()
+        else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            add.rn.f32 r0, fa0, fb0;\n            add.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -1157,7 +1163,11 @@ def bfloat2_habs2(x: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def bfloat2_hmax2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """BFloat16x2 max - element-wise max of 2 bf16 pairs."""
-    ptx = "max.bf16x2 $0, $1, $2;" if _supports_sm90_bf16x2_alu() else '\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            max.f32 r0, fa0, fb0;\n            max.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        '
+    ptx = (
+        "max.bf16x2 $0, $1, $2;"
+        if _supports_sm90_bf16x2_alu()
+        else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            max.f32 r0, fa0, fb0;\n            max.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
