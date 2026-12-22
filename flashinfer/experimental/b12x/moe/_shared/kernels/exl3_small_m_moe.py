@@ -1,20 +1,20 @@
-"""2-kernel Ampere/Ada small-M (T <= 8) fused EXL3 MUL1 MoE pipeline for Mistral 5.
+"""2-kernel Ampere/Ada small-M (T <= 8) fused EXL3 MUL1 MoE pipeline.
 
 Replaces the 6-kernel routed MoE pipeline (pack_routes + had_pre + W1 W4A16 +
 clamped_relu2_bridge + W2 W4A16 + had_post_reduce) with TWO fused kernels:
 
 1. ``EXL3MoESmallMW1BridgeKernel``:
-   - Grid: ``(I // 128, T * top_k, 1)`` — ZERO route packing, ZERO M=16 padding!
+   - Grid: ``(T * top_k, I // 128, 1)`` — ZERO route packing, ZERO M=16 padding.
    - Parallel upfront ``had_pre`` (all warps compute ``hidden[tok] * w1_suh[e] -> H128``
      into ``smem_x`` with vectorized 64-bit loads and a single ``sync_threads()``).
-   - 3-stage 16-byte coalesced ``cp.async.cg.shared.global`` over 8 N-tiles (128 cols).
+   - 2-stage 16-byte coalesced ``cp.async.cg.shared.global`` over 8 N-tiles (128 cols).
    - Native ``m16n8k16`` FP16 Tensor Core accumulation.
    - Fuses post-W1 ``H128 * w1_svh[e] -> clamped_relu2(scale) (BF16 rounded) -> * w2_suh[e] -> pre-W2 H128``
      directly into ``w2_in[flat_row, :]`` (FP16).
 
 2. ``EXL3MoESmallMW2ReduceKernel``:
-   - Grid: ``(H // 128, T * top_k, split_k)`` — reads pre-rotated ``w2_in[flat_row, :]`` directly!
-   - 3-stage 16-byte coalesced ``cp.async`` over 8 N-tiles (128 cols) with split-K parallelism.
+   - Grid: ``(T * top_k, H // 128, split_k)`` — reads pre-rotated ``w2_in[flat_row, :]`` directly.
+   - 2-stage 16-byte coalesced ``cp.async`` over 8 N-tiles (128 cols) with split-K parallelism.
    - Because H128 is linear, each ``(route, sk)`` CTA fuses post-W2
      ``H128 * w2_svh[e] * topk_weights[flat_row]`` -> stores FP32 partial into L2.
    - Deterministic ``atom.acq_rel.gpu.global.add`` last-CTA across ``top_k * split_k`` sums all
@@ -32,7 +32,8 @@ from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
-from b12x._lib.hadamard import _load4_f32
+from b12x._lib.hadamard import _load4_f32, _validate_cuda_tensor, _wht128_warp
+from b12x.gemm.trellis_linear._small_m_gemv import _SM8X_MAX_SHARED_BYTES, _funnel256
 from b12x._lib.intrinsics.atomics import (
     atom_add_acq_rel_gpu_u32,
     ld_shared_f32,
@@ -71,23 +72,31 @@ from b12x.moe._shared.trellis_codebooks import (
     trellis_half_bits,
 )
 
-_INV_SQRT_128 = 1.0 / math.sqrt(128.0)
 _NUM_STAGES = 2
+_MOE_SMALL_M_COUNTERS_CONSTANT = "moe.exl3_small_m_counters"
 
 
 def get_moe_small_m_counters(
-    device: torch.device, scratch: torch.Tensor, min_slots: int
+    device: torch.device,
+    scratch: torch.Tensor | None = None,
+    min_slots: int = 1024,
 ) -> torch.Tensor:
-    """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``."""
+    """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``.
+
+    Counters are auto-reset by the last arriving CTA and keyed by ``(device, bucket)``
+    for sequential single-stream launches. Pass a dedicated zero-initialized ``counters``
+    tensor directly to :func:`run_moe_small_m` for concurrent multi-stream launches.
+    """
+    del scratch
     from b12x._lib.device_constants import get_device_constant
 
     needed = max(1024, int(min_slots))
     bucket = 1 << (needed - 1).bit_length()
-    key = ("moe.exl3_small_m_counters", int(scratch.data_ptr()), bucket)
     return get_device_constant(
-        key,
+        _MOE_SMALL_M_COUNTERS_CONSTANT,
         device,
         lambda dev, alloc: alloc((bucket,), dtype=torch.uint32, device=dev).zero_(),
+        key=(bucket,),
     )
 
 
@@ -112,30 +121,6 @@ def choose_moe_small_m_schedule(
     return w1_warps_k, w2_warps_k, w2_split_k
 
 
-@cute.jit
-def _funnel256(a: Uint32, b: Uint32, s2: Int32) -> Uint32:
-    merged = (Int64(a) << Int64(32)) | Int64(b)
-    return Uint32(merged >> Int64(s2))
-
-
-@cute.jit
-def _wht128_warp(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32):
-    a0, a1, a2, a3 = v0 + v1, v0 - v1, v2 + v3, v2 - v3
-    b0, b1, b2, b3 = a0 + a2, a1 + a3, a0 - a2, a1 - a3
-    for mask in (1, 2, 4, 8, 16):
-        sign = Float32(-1.0) if (lane & Int32(mask)) != Int32(0) else Float32(1.0)
-        p0 = cute.arch.shuffle_sync_bfly(b0, offset=mask)
-        p1 = cute.arch.shuffle_sync_bfly(b1, offset=mask)
-        p2 = cute.arch.shuffle_sync_bfly(b2, offset=mask)
-        p3 = cute.arch.shuffle_sync_bfly(b3, offset=mask)
-        b0 = p0 + sign * b0
-        b1 = p1 + sign * b1
-        b2 = p2 + sign * b2
-        b3 = p3 + sign * b3
-    inv = Float32(_INV_SQRT_128)
-    return b0 * inv, b1 * inv, b2 * inv, b3 * inv
-
-
 class EXL3MoESmallMW1BridgeKernel:
     """Fused pre-W1 H128 + W1 EXL3 MUL1 GEMV + post-W1 H128 * w1_svh -> clamped_relu2 -> * w2_suh -> pre-W2 H128."""
 
@@ -149,8 +134,14 @@ class EXL3MoESmallMW1BridgeKernel:
         in_is_bf16: bool = True,
         warps_k: int = 4,
     ):
-        assert size_k % 128 == 0 and size_n % 128 == 0
-        assert warps_k in (2, 4, 8)
+        if size_k <= 0 or size_n <= 0 or size_k % 128 != 0 or size_n % 128 != 0:
+            raise ValueError(
+                f"K and N must be positive multiples of 128, got K={size_k}, N={size_n}"
+            )
+        if warps_k not in (2, 4, 8):
+            raise ValueError(f"warps_k must be 2, 4, or 8, got {warps_k}")
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
         self.size_k = int(size_k)
         self.size_n = int(size_n)
         self.top_k = int(top_k)
@@ -170,6 +161,12 @@ class EXL3MoESmallMW1BridgeKernel:
         self.red_pool_u32 = self.warps_k * 128
         self.union_pool_u32 = max(self.w_pool_u32, self.red_pool_u32)
         self.smem_x_u32 = self.size_k // 2  # entire rotated FP16 vector [K]
+        self.shared_memory_bytes = (self.union_pool_u32 + self.smem_x_u32) * 4
+        if self.shared_memory_bytes > _SM8X_MAX_SHARED_BYTES:
+            raise ValueError(
+                f"EXL3MoESmallMW1BridgeKernel shared memory {self.shared_memory_bytes} "
+                f"exceeds {_SM8X_MAX_SHARED_BYTES} bytes (K={self.size_k}, bits={self.bits}, warps_k={self.warps_k})"
+            )
 
     @cute.jit
     def __call__(
@@ -500,9 +497,18 @@ class EXL3MoESmallMW2ReduceKernel:
         warps_k: int = 4,
         split_k: int = 1,
     ):
-        assert size_k % 16 == 0 and size_n % 128 == 0
-        assert warps_k in (2, 4, 8)
-        assert (size_k // 16) % split_k == 0
+        if size_k <= 0 or size_n <= 0 or size_k % 16 != 0 or size_n % 128 != 0:
+            raise ValueError(
+                f"W2 requires positive K % 16 == 0 and N % 128 == 0, got K={size_k}, N={size_n}"
+            )
+        if warps_k not in (2, 4, 8):
+            raise ValueError(f"warps_k must be 2, 4, or 8, got {warps_k}")
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+        if split_k <= 0 or (size_k // 16) % split_k != 0:
+            raise ValueError(
+                f"split_k must divide K//16 ({size_k // 16}), got split_k={split_k}"
+            )
         self.size_k = int(size_k)
         self.size_n = int(size_n)
         self.top_k = int(top_k)
@@ -523,6 +529,12 @@ class EXL3MoESmallMW2ReduceKernel:
         self.w_pool_u32 = self.warps_k * _NUM_STAGES * self.block8_u32
         self.red_pool_u32 = self.warps_k * 128
         self.union_pool_u32 = max(self.w_pool_u32, self.red_pool_u32)
+        self.shared_memory_bytes = (self.union_pool_u32 + 4) * 4
+        if self.shared_memory_bytes > _SM8X_MAX_SHARED_BYTES:
+            raise ValueError(
+                f"EXL3MoESmallMW2ReduceKernel shared memory {self.shared_memory_bytes} "
+                f"exceeds {_SM8X_MAX_SHARED_BYTES} bytes"
+            )
 
     @cute.jit
     def __call__(
@@ -983,47 +995,128 @@ def run_moe_small_m(
     w1_compiled,
     w2_compiled,
 ) -> torch.Tensor:
+    _validate_cuda_tensor(hidden, name="run_moe_small_m hidden", align_bytes=8)
+    dev = hidden.device
+    for name, tensor, align in (
+        ("w1_suh", w1_suh, 8),
+        ("w1_trellis", w1_trellis, 16),
+        ("w1_svh", w1_svh, 8),
+        ("w2_suh", w2_suh, 8),
+        ("w2_trellis", w2_trellis, 16),
+        ("w2_svh", w2_svh, 8),
+        ("topk_ids", topk_ids, 4),
+        ("topk_weights", topk_weights, 4),
+        ("w2_in", w2_in, 8),
+        ("partials", partials, 16),
+        ("counters", counters, 4),
+        ("output", output, 8),
+    ):
+        _validate_cuda_tensor(
+            tensor, name=f"run_moe_small_m {name}", device=dev, align_bytes=align
+        )
+    if hidden.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"run_moe_small_m hidden must be fp16 or bf16, got {hidden.dtype}"
+        )
+    if output.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"run_moe_small_m output must be fp16 or bf16, got {output.dtype}"
+        )
+    if topk_ids.dtype != torch.int32:
+        raise TypeError(f"run_moe_small_m topk_ids must be int32, got {topk_ids.dtype}")
+    if topk_weights.dtype != torch.float32:
+        raise TypeError(
+            f"run_moe_small_m topk_weights must be float32, got {topk_weights.dtype}"
+        )
+    if w2_in.dtype != torch.float16:
+        raise TypeError(f"run_moe_small_m w2_in must be float16, got {w2_in.dtype}")
+    if partials.dtype != torch.float32:
+        raise TypeError(
+            f"run_moe_small_m partials must be float32, got {partials.dtype}"
+        )
+    if counters.dtype != torch.uint32:
+        raise TypeError(
+            f"run_moe_small_m counters must be uint32, got {counters.dtype}"
+        )
+    if hidden.ndim != 2 or tuple(output.shape) != tuple(hidden.shape):
+        raise ValueError(
+            f"run_moe_small_m requires matching 2D hidden and output, "
+            f"got hidden={tuple(hidden.shape)} output={tuple(output.shape)}"
+        )
+    num_tokens, hidden_size = (int(v) for v in hidden.shape)
+    if hidden_size % 128 != 0:
+        raise ValueError(
+            f"run_moe_small_m requires hidden_size % 128 == 0, got {hidden_size}"
+        )
+    if (
+        topk_ids.ndim != 2
+        or topk_ids.shape[0] != num_tokens
+        or tuple(topk_weights.shape) != tuple(topk_ids.shape)
+    ):
+        raise ValueError(
+            f"run_moe_small_m requires matching [T, top_k] topk_ids and topk_weights for T={num_tokens}"
+        )
     num_flat = int(topk_ids.numel())
+    if (
+        w2_in.ndim != 2
+        or int(w2_in.shape[0]) != num_flat
+        or int(w2_in.shape[1]) % 128 != 0
+    ):
+        raise ValueError(
+            f"run_moe_small_m w2_in must have shape [{num_flat}, I] with I % 128 == 0, got {tuple(w2_in.shape)}"
+        )
+    min_counters = num_tokens * (hidden_size // 128)
+    if counters.numel() < min_counters:
+        raise ValueError(
+            f"run_moe_small_m counters needs >= {min_counters} elements, got {counters.numel()}"
+        )
     cs = float(clamp_scale)
-    stream = current_cuda_stream()
-    run_compiled(
-        w1_compiled,
-        (
-            Int64(hidden.data_ptr()),
-            Int64(w1_suh.data_ptr()),
-            Int64(w1_trellis.data_ptr()),
-            Int64(w1_svh.data_ptr()),
-            Int64(w2_suh.data_ptr()),
-            make_ptr(
-                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+    if not math.isfinite(cs) or cs <= 0.0:
+        raise ValueError(
+            f"clamp_scale must be finite and positive, got {clamp_scale!r}"
+        )
+    if num_tokens == 0 or num_flat == 0:
+        return output
+    with torch.cuda.device(dev):
+        stream = current_cuda_stream()
+        run_compiled(
+            w1_compiled,
+            (
+                Int64(hidden.data_ptr()),
+                Int64(w1_suh.data_ptr()),
+                Int64(w1_trellis.data_ptr()),
+                Int64(w1_svh.data_ptr()),
+                Int64(w2_suh.data_ptr()),
+                make_ptr(
+                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                Int64(w2_in.data_ptr()),
+                Int32(num_flat),
+                Float32(cs),
+                Float32(1.0 / cs),
+                stream,
             ),
-            Int64(w2_in.data_ptr()),
-            Int32(num_flat),
-            Float32(cs),
-            Float32(1.0 / cs),
-            stream,
-        ),
-    )
-    run_compiled(
-        w2_compiled,
-        (
-            Int64(w2_in.data_ptr()),
-            Int64(w2_trellis.data_ptr()),
-            Int64(w2_svh.data_ptr()),
-            make_ptr(
-                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+        )
+        run_compiled(
+            w2_compiled,
+            (
+                Int64(w2_in.data_ptr()),
+                Int64(w2_trellis.data_ptr()),
+                Int64(w2_svh.data_ptr()),
+                make_ptr(
+                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Float32,
+                    topk_weights.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                Int64(output.data_ptr()),
+                Int64(partials.data_ptr()),
+                Int64(counters.data_ptr()),
+                Int32(num_flat),
+                stream,
             ),
-            make_ptr(
-                Float32,
-                topk_weights.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            Int64(output.data_ptr()),
-            Int64(partials.data_ptr()),
-            Int64(counters.data_ptr()),
-            Int32(num_flat),
-            stream,
-        ),
-    )
-    return output
+        )
+        return output

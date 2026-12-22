@@ -14,8 +14,6 @@ Computes ``y = (H128(x * suh) @ W_trellis) @ H128 * svh`` in a single kernel lau
 
 from __future__ import annotations
 
-import math
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -23,6 +21,7 @@ from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
+from b12x._lib.hadamard import _wht128_warp
 from b12x._lib.intrinsics.atomics import (
     atom_add_acq_rel_gpu_u32,
     ld_shared_f32,
@@ -62,15 +61,17 @@ from b12x.moe._shared.trellis_codebooks import (
     trellis_half_bits,
 )
 
-_INV_SQRT_128 = 1.0 / math.sqrt(128.0)
 _MAX_SMALL_M_ROWS = 8
 _MAX_SPLIT_K = 12
+_SM8X_MAX_SHARED_BYTES = 49_152
+_SMALL_M_SUPPORTED_CCS = ((8, 0), (8, 6), (8, 9))
+_SMALL_M_COUNTERS_CONSTANT = "trellis_linear.small_m_counters"
 
 
 def is_small_m_gemv_eligible(query, device) -> bool:
     """Return True when this TrellisQuery should use the fused Ampere/Ada small-M GEMV."""
     cc = getattr(device, "compute_capability", None)
-    if not isinstance(cc, tuple) or len(cc) < 2 or cc[0] != 8:
+    if not isinstance(cc, tuple) or len(cc) < 2 or cc[:2] not in _SMALL_M_SUPPORTED_CCS:
         return False
     return (
         1 <= int(query.max_rows) <= _MAX_SMALL_M_ROWS
@@ -80,6 +81,15 @@ def is_small_m_gemv_eligible(query, device) -> bool:
         and query.compute_dtype == "float16"
         and query.input_dtype in ("float16", "bfloat16")
         and query.output_dtype == query.input_dtype
+        and query.transform_mode == "extension"
+        and not (
+            query.gemm_output_provided
+            or query.input_f16_provided
+            or query.rotated_f16_provided
+            or query.rotated_compute_provided
+            or query.gemm_output_f16_provided
+            or query.output_f16_provided
+        )
         and int(query.in_features) % 128 == 0
         and int(query.out_features) % 128 == 0
         and query.bits in TRELLIS256_BITS
@@ -139,19 +149,42 @@ def small_m_gemv_scratch_elements(
     return (int(size_n) // 128) * split_k * int(m_rows) * 128
 
 
-def get_small_m_counters(
-    device: torch.device, scratch: torch.Tensor, min_blocks: int
-) -> torch.Tensor:
+def small_m_gemv_shared_memory_bytes(
+    *,
+    m_rows: int,
+    size_k: int,
+    size_n: int,
+    bits: int | float,
+    sm_count: int,
+) -> int:
+    """Return total CTA shared memory bytes required by ``TrellisMul1FusedSmallMKernel``."""
+    warps_k, _ = select_small_m_config(
+        m_rows=m_rows, size_k=size_k, size_n=size_n, bits=bits, sm_count=sm_count
+    )
+    half_bits = trellis_half_bits(normalize_trellis_bits(bits))
+    block8_u32 = 8 * 4 * half_bits
+    union_pool_u32 = max(warps_k * 2 * block8_u32, warps_k * int(m_rows) * 128)
+    smem_x_u32 = 2 * int(m_rows) * 64
+    smem_flag_u32 = 4
+    return (union_pool_u32 + smem_x_u32 + smem_flag_u32) * 4
+
+
+def small_m_counters_bucket(min_blocks: int) -> int:
+    """Return the power-of-two counter buffer length covering ``min_blocks``."""
+    needed = max(4096, int(min_blocks))
+    return 1 << (needed - 1).bit_length()
+
+
+def get_small_m_counters(device: torch.device, min_blocks: int) -> torch.Tensor:
     """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``."""
     from b12x._lib.device_constants import get_device_constant
 
-    needed = max(4096, int(min_blocks))
-    bucket = 1 << (needed - 1).bit_length()
-    key = ("trellis_linear.small_m_counters", int(scratch.data_ptr()), bucket)
+    bucket = small_m_counters_bucket(min_blocks)
     return get_device_constant(
-        key,
+        _SMALL_M_COUNTERS_CONSTANT,
         device,
         lambda dev, alloc: alloc((bucket,), dtype=torch.uint32, device=dev).zero_(),
+        key=(bucket,),
     )
 
 
@@ -159,31 +192,6 @@ def get_small_m_counters(
 def _funnel256(a: Uint32, b: Uint32, s2: Int32) -> Uint32:
     merged = (Int64(a) << Int64(32)) | Int64(b)
     return Uint32(merged >> Int64(s2))
-
-
-@cute.jit
-def _wht128_warp(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32):
-    a0 = v0 + v1
-    a1 = v0 - v1
-    a2 = v2 + v3
-    a3 = v2 - v3
-    b0 = a0 + a2
-    b1 = a1 + a3
-    b2 = a0 - a2
-    b3 = a1 - a3
-    for stage in cutlass.range_constexpr(5):
-        mask = 1 << stage
-        p0 = cute.arch.shuffle_sync_bfly(b0, offset=mask)
-        p1 = cute.arch.shuffle_sync_bfly(b1, offset=mask)
-        p2 = cute.arch.shuffle_sync_bfly(b2, offset=mask)
-        p3 = cute.arch.shuffle_sync_bfly(b3, offset=mask)
-        neg = (lane & Int32(mask)) != Int32(0)
-        b0 = p0 - b0 if neg else b0 + p0
-        b1 = p1 - b1 if neg else b1 + p1
-        b2 = p2 - b2 if neg else b2 + p2
-        b3 = p3 - b3 if neg else b3 + p3
-    inv = Float32(_INV_SQRT_128)
-    return b0 * inv, b1 * inv, b2 * inv, b3 * inv
 
 
 class TrellisMul1FusedSmallMKernel:
@@ -230,6 +238,12 @@ class TrellisMul1FusedSmallMKernel:
         self.w_pool_u32 = self.warps_k * 2 * self.block8_u32
         self.red_pool_u32 = self.warps_k * self.m_rows * 128
         self.union_pool_u32 = max(self.w_pool_u32, self.red_pool_u32)
+        self.shared_memory_bytes = (self.union_pool_u32 + 2 * self.m_rows * 64 + 4) * 4
+        if self.shared_memory_bytes > _SM8X_MAX_SHARED_BYTES:
+            raise ValueError(
+                f"TrellisMul1FusedSmallMKernel shared memory {self.shared_memory_bytes} "
+                f"exceeds {_SM8X_MAX_SHARED_BYTES} bytes"
+            )
 
     @cute.jit
     def __call__(
@@ -729,31 +743,93 @@ def run_small_m_gemv(
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute one prepared fused small-M EXL3 MUL1 GEMV."""
-    if output is None:
-        output = torch.empty(
-            (int(x.shape[0]), int(weight.out_features)),
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import _trellis_dense_buffer
+
+    if not isinstance(x, torch.Tensor) or not x.is_cuda:
+        raise ValueError("x must be a CUDA tensor")
+    if x.ndim != 2 or not (1 <= int(x.shape[0]) <= _MAX_SMALL_M_ROWS):
+        raise ValueError(
+            f"x must be a rank-2 tensor with 1..{_MAX_SMALL_M_ROWS} rows, got {tuple(x.shape)}"
+        )
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(f"x must be fp16 or bf16, got {x.dtype}")
+    if not x.is_contiguous() or int(x.data_ptr()) % 8 != 0:
+        raise ValueError("x must be a contiguous, 8-byte-aligned CUDA tensor")
+    m, size_k = (int(v) for v in x.shape)
+    size_n = int(weight.out_features)
+    if size_k != int(weight.in_features):
+        raise ValueError(
+            f"x has K={size_k}, prepared dense weight expects {weight.in_features}"
+        )
+    if weight.trellis.device != x.device:
+        raise ValueError("x and prepared dense weight must be on the same CUDA device")
+    if not weight.trellis.is_contiguous() or int(weight.trellis.data_ptr()) % 16 != 0:
+        raise ValueError(
+            "prepared dense trellis payload must be contiguous and 16-byte aligned"
+        )
+    for name, scale in (("suh", weight.suh), ("svh", weight.svh)):
+        if (
+            scale.device != x.device
+            or not scale.is_contiguous()
+            or int(scale.data_ptr()) % 8 != 0
+        ):
+            raise ValueError(
+                f"prepared dense {name} must be contiguous and 8-byte aligned on {x.device}"
+            )
+    if (
+        not isinstance(partials, torch.Tensor)
+        or not partials.is_cuda
+        or partials.device != x.device
+        or partials.dtype != torch.float32
+        or not partials.is_contiguous()
+        or int(partials.data_ptr()) % 16 != 0
+        or partials.numel() < 128
+    ):
+        raise ValueError(
+            f"partials must be a contiguous, 16-byte-aligned float32 tensor on {x.device}"
+        )
+    n_blocks = size_n // 128
+    if (
+        not isinstance(counters, torch.Tensor)
+        or not counters.is_cuda
+        or counters.device != x.device
+        or counters.dtype != torch.uint32
+        or not counters.is_contiguous()
+        or int(counters.data_ptr()) % 4 != 0
+        or counters.numel() < n_blocks
+    ):
+        raise ValueError(
+            f"counters must be a contiguous, 4-byte-aligned uint32 tensor with >= {n_blocks} "
+            f"elements on {x.device}"
+        )
+
+    with torch.cuda.device(x.device):
+        output = _trellis_dense_buffer(
+            "output",
+            output,
+            shape=(m, size_n),
             dtype=x.dtype,
             device=x.device,
         )
-    in_dt = BFloat16 if x.dtype == torch.bfloat16 else Float16
-    p_x = make_ptr(in_dt, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
-    p_suh = make_ptr(
-        Float16, weight.suh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
-    )
-    p_svh = make_ptr(
-        Float16, weight.svh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
-    )
-    run_compiled(
-        compiled,
-        (
-            p_x,
-            p_suh,
-            Int64(weight.trellis.data_ptr()),
-            p_svh,
-            Int64(output.data_ptr()),
-            Int64(partials.data_ptr()),
-            Int64(counters.data_ptr()),
-            current_cuda_stream(),
-        ),
-    )
-    return output
+        in_dt = BFloat16 if x.dtype == torch.bfloat16 else Float16
+        p_x = make_ptr(in_dt, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
+        p_suh = make_ptr(
+            Float16, weight.suh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
+        )
+        p_svh = make_ptr(
+            Float16, weight.svh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
+        )
+        run_compiled(
+            compiled,
+            (
+                p_x,
+                p_suh,
+                Int64(weight.trellis.data_ptr()),
+                p_svh,
+                Int64(output.data_ptr()),
+                Int64(partials.data_ptr()),
+                Int64(counters.data_ptr()),
+                current_cuda_stream(),
+            ),
+        )
+        return output

@@ -526,3 +526,455 @@ def test_sm121_and_non_sm121_fuzz_sweep_validity_and_reachability():
                     assert TUNING.default_config(q, non_sm121) == TrellisConfig(
                         backend="cutedsl", block_rows=br, tile_k=tk, tile_n=tn
                     )
+
+
+SM80_DEVICE = DeviceIdentity("nvidia", (8, 0), 108, "SM80")
+SM86_DEVICE = DeviceIdentity("nvidia", (8, 6), 82, "SM86")
+SM87_DEVICE = DeviceIdentity("nvidia", (8, 7), 16, "SM87")
+
+
+@pytest.mark.parametrize("device", (SM80_DEVICE, SM86_DEVICE, SM89_DEVICE))
+@pytest.mark.parametrize("bits", (1.5, 2, 2.5, 3, 3.5, 4, 5, 6))
+@pytest.mark.parametrize("rows", (1, 4, 8))
+@pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
+def test_small_m_gemv_eligible_defaults_and_smem_contract(device, bits, rows, dtype):
+    from b12x.gemm.trellis_linear._small_m_gemv import (
+        TrellisMul1FusedSmallMKernel,
+        _SM8X_MAX_SHARED_BYTES,
+        is_small_m_gemv_eligible,
+        select_small_m_config,
+        small_m_gemv_scratch_elements,
+        small_m_gemv_shared_memory_bytes,
+    )
+
+    q = query(
+        max_rows=rows,
+        in_features=4096,
+        out_features=4096,
+        input_dtype=dtype,
+        compute_dtype="float16",
+        output_dtype=dtype,
+        codebook="mul1",
+        bits=bits,
+    )
+    assert is_small_m_gemv_eligible(q, device)
+    default = TUNING.default_config(q, device)
+    assert default == TrellisConfig(
+        backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128
+    )
+    TUNING.validate_config(q, default, device)
+    for effort in ("off", "default", "audit"):
+        active = replace(q, autotune_effort=effort)
+        choices = {cfg for _, cfg in TUNING.choices(active, device)}
+        assert choices == {default}
+
+    warps_k, split_k = select_small_m_config(
+        m_rows=rows,
+        size_k=q.in_features,
+        size_n=q.out_features,
+        bits=bits,
+        sm_count=device.sm_count,
+    )
+    kernel_obj = TrellisMul1FusedSmallMKernel(
+        m_rows=rows,
+        size_k=q.in_features,
+        size_n=q.out_features,
+        bits=bits,
+        in_is_bf16=(dtype == "bfloat16"),
+        out_is_bf16=(dtype == "bfloat16"),
+        warps_k=warps_k,
+        split_k=split_k,
+    )
+    smem = small_m_gemv_shared_memory_bytes(
+        m_rows=rows,
+        size_k=q.in_features,
+        size_n=q.out_features,
+        bits=bits,
+        sm_count=device.sm_count,
+    )
+    assert smem == kernel_obj.shared_memory_bytes <= _SM8X_MAX_SHARED_BYTES
+    scratch_elems = small_m_gemv_scratch_elements(
+        m_rows=rows,
+        size_k=q.in_features,
+        size_n=q.out_features,
+        bits=bits,
+        sm_count=device.sm_count,
+    )
+    expected_scratch = (
+        128 if split_k <= 1 else (q.out_features // 128) * split_k * rows * 128
+    )
+    assert scratch_elems == expected_scratch
+
+
+@pytest.mark.parametrize(
+    ("device", "changes"),
+    [
+        # Untested Jetson SM87 and SM12x are excluded.
+        (SM87_DEVICE, {}),
+        (DEVICE, {}),
+        (SM121_DEVICE, {}),
+        # M > 8, non-MUL1 codebook, BF16 compute, and paired layouts fall back to cutedsl.
+        (SM86_DEVICE, {"max_rows": 9}),
+        (SM86_DEVICE, {"codebook": "mcg"}),
+        (SM86_DEVICE, {"codebook": "lut_e4m3"}),
+        (SM86_DEVICE, {"compute_dtype": "bfloat16"}),
+        # Custom supplied transforms must never silently run the hardcoded WHT.
+        (SM86_DEVICE, {"transform_mode": "supplied"}),
+        # Any caller-provided intermediate workspace stays on cutedsl.
+        (SM86_DEVICE, {"gemm_output_provided": True}),
+        (SM86_DEVICE, {"input_f16_provided": True}),
+        (SM86_DEVICE, {"rotated_f16_provided": True}),
+        (SM86_DEVICE, {"rotated_compute_provided": True}),
+        (SM86_DEVICE, {"gemm_output_f16_provided": True}),
+        (SM86_DEVICE, {"output_f16_provided": True}),
+    ],
+)
+def test_small_m_gemv_ineligible_cases_stay_on_cutedsl(device, changes):
+    from b12x.gemm.trellis_linear._small_m_gemv import is_small_m_gemv_eligible
+
+    base = query(
+        max_rows=4,
+        in_features=4096,
+        out_features=4096,
+        input_dtype="bfloat16",
+        compute_dtype="float16",
+        output_dtype="bfloat16",
+        codebook="mul1",
+        bits=4,
+    )
+    q = replace(base, **changes)
+    assert not is_small_m_gemv_eligible(q, device)
+    default = TUNING.default_config(q, device)
+    assert default.backend == "cutedsl"
+    with pytest.raises(ValueError, match="invalid small_m_gemv"):
+        TUNING.validate_config(
+            q,
+            TrellisConfig(backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128),
+            device,
+        )
+
+
+def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch):
+    import sys
+    import types
+    import torch
+
+    from b12x._lib.hadamard import had_r_128
+    from b12x.gemm.trellis_linear._preparation import (
+        _TrellisExecutionState,
+        _uses_builtin_hadamard,
+        plan,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+
+    empty = torch.empty(0)
+    weight = PreparedTrellis256DenseWeight(
+        trellis=empty,
+        suh=empty,
+        svh=empty,
+        scale=empty,
+        global_scale=empty,
+        workspace=empty,
+        in_features=4096,
+        out_features=4096,
+        params_dtype=torch.float16,
+        trellis_bits=4,
+        trellis_codebook="mul1",
+    )
+    device_sm120 = SimpleNamespace(ordinal=0, identity=DEVICE)
+    device_sm86 = SimpleNamespace(ordinal=0, identity=SM86_DEVICE)
+    cutedsl_cfg = TrellisConfig(backend="cutedsl", block_rows=64, tile_k=64, tile_n=256)
+    small_m_cfg = TrellisConfig(
+        backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128
+    )
+
+    # Custom supplied transform does not compile builtin had_pre/had_post.
+    custom_had = lambda *a, **kw: None  # noqa: E731
+    q_custom = query(
+        max_rows=4,
+        codebook="mul1",
+        bits=4,
+        transform_mode="supplied",
+    )
+    assert not _uses_builtin_hadamard(custom_had)
+    jobs_custom = plan(q_custom, weight=weight, hadamard_128=custom_had)._compile_jobs(
+        cutedsl_cfg, device_sm120
+    )
+    assert jobs_custom[0].args[-1] is False
+
+    # Explicit b12x._lib.hadamard.had_r_128 compiles builtin had_pre/had_post on cutedsl.
+    assert _uses_builtin_hadamard(had_r_128)
+    jobs_builtin = plan(q_custom, weight=weight, hadamard_128=had_r_128)._compile_jobs(
+        cutedsl_cfg, device_sm120
+    )
+    assert jobs_builtin[0].args[-1] is True
+
+    # When exllamav3_ext is importable, transform_mode="extension" skips builtin had_pre/had_post.
+    fake_ext = types.ModuleType("exllamav3_ext")
+    fake_ext.had_r_128 = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", fake_ext)
+    q_ext = query(max_rows=4, codebook="mul1", bits=4, transform_mode="extension")
+    assert not _uses_builtin_hadamard(None)
+    jobs_ext = plan(q_ext, weight=weight)._compile_jobs(cutedsl_cfg, device_sm120)
+    assert jobs_ext[0].args[-1] is False
+
+    # When exllamav3_ext is absent, cutedsl compiles builtin had_pre/had_post, while small_m_gemv does not.
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", None)
+    assert _uses_builtin_hadamard(None)
+    jobs_fallback = plan(q_ext, weight=weight)._compile_jobs(cutedsl_cfg, device_sm120)
+    assert jobs_fallback[0].args[-1] is True
+    jobs_small_m = plan(q_ext, weight=weight)._compile_jobs(small_m_cfg, device_sm86)
+    assert jobs_small_m[0].args[-1] is False
+
+    # __b12x_dependencies__ exposes hadamard programs alongside launch.kernel when present.
+    gemm_prog = object()
+    had_pre_prog = object()
+    had_post_prog = object()
+    state = _TrellisExecutionState(
+        query=q_ext,
+        weight=weight,
+        device=torch.device("cpu"),
+        launch=SimpleNamespace(kernel=gemm_prog),
+        execution_lut=None,
+        hadamard_128=had_r_128,
+        grid_cap=1,
+        c_tmp_owner=None,
+        hadamard_programs=(had_pre_prog, had_post_prog),
+    )
+    assert state.__b12x_dependencies__ == (gemm_prog, had_pre_prog, had_post_prog)
+
+
+def test_small_m_counters_device_constant_contract_and_persistent_memory():
+    import torch
+    from _flashinfer_device_constants import (
+        DeviceConstantScope,
+        clear_device_constants,
+        lookup_device_constant,
+        persistent_constant_allocator,
+    )
+    from b12x.gemm.trellis_linear._preparation import plan
+    from b12x.gemm.trellis_linear._small_m_gemv import (
+        _SMALL_M_COUNTERS_CONSTANT,
+        get_small_m_counters,
+        small_m_counters_bucket,
+    )
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+
+    scope = DeviceConstantScope()
+    with persistent_constant_allocator(None, scope=scope):
+        c1 = get_small_m_counters(torch.device("cpu"), 32)
+        c2 = get_small_m_counters(torch.device("cpu"), 64)
+        assert c1 is c2
+        assert c1.dtype == torch.uint32
+        assert c1.numel() == small_m_counters_bucket(32) == 4096
+        assert int(c1.sum().item()) == 0
+        assert (
+            lookup_device_constant(
+                _SMALL_M_COUNTERS_CONSTANT, torch.device("cpu"), key=(4096,)
+            )
+            is c1
+        )
+        clear_device_constants(name=_SMALL_M_COUNTERS_CONSTANT, scope=scope)
+        assert (
+            lookup_device_constant(
+                _SMALL_M_COUNTERS_CONSTANT, torch.device("cpu"), key=(4096,)
+            )
+            is None
+        )
+
+    # PersistentMemory accounts for small_m_counters on small_m_gemv plans.
+    empty = torch.empty(0)
+    weight = PreparedTrellis256DenseWeight(
+        trellis=empty,
+        suh=empty,
+        svh=empty,
+        scale=empty,
+        global_scale=empty,
+        workspace=empty,
+        in_features=4096,
+        out_features=4096,
+        params_dtype=torch.float16,
+        trellis_bits=4,
+        trellis_codebook="mul1",
+    )
+    from b12x.preparation.types import _plan_scope
+
+    q = query(max_rows=2, codebook="mul1", bits=4)
+    p = plan(q, weight=weight)
+    cfg = TrellisConfig(backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128)
+    with _plan_scope(p):
+        mem = p._memory_requirements(
+            cfg, SimpleNamespace(ordinal=0, identity=SM86_DEVICE)
+        )
+    counter_entries = [
+        entry
+        for entry in mem.persistent
+        if isinstance(entry.key, tuple) and entry.key[0] == _SMALL_M_COUNTERS_CONSTANT
+    ]
+    assert len(counter_entries) == 1
+    assert counter_entries[0].required_nbytes == 4096 * 4
+
+
+def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
+    monkeypatch,
+):
+    from contextlib import contextmanager
+    import torch
+
+    from b12x.gemm.trellis_linear import _small_m_gemv as mod
+    from b12x.moe._shared.kernels.w4a16.kernel import execution as exec_mod
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, base: torch.Tensor, *, ptr: int, dev: torch.device):
+            obj = torch.Tensor._make_subclass(cls, base, require_grad=False)
+            obj._fake_ptr = ptr
+            obj._fake_dev = dev
+            return obj
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return self._fake_dev
+
+        def data_ptr(self) -> int:
+            return self._fake_ptr
+
+    dev = torch.device("cuda", 1)
+    x = _FakeCudaTensor(
+        torch.zeros((2, 128), dtype=torch.bfloat16), ptr=0x1000, dev=dev
+    )
+    suh = _FakeCudaTensor(torch.ones((128,), dtype=torch.float16), ptr=0x2000, dev=dev)
+    svh = _FakeCudaTensor(torch.ones((128,), dtype=torch.float16), ptr=0x3000, dev=dev)
+    trellis = _FakeCudaTensor(
+        torch.zeros((8, 8, 64), dtype=torch.int16), ptr=0x4000, dev=dev
+    )
+    partials = _FakeCudaTensor(
+        torch.zeros((256,), dtype=torch.float32), ptr=0x5000, dev=dev
+    )
+    counters = _FakeCudaTensor(
+        torch.zeros((4096,), dtype=torch.uint32), ptr=0x6000, dev=dev
+    )
+    out = _FakeCudaTensor(
+        torch.zeros((2, 128), dtype=torch.bfloat16), ptr=0x7000, dev=dev
+    )
+    weight = SimpleNamespace(
+        in_features=128, out_features=128, trellis=trellis, suh=suh, svh=svh
+    )
+
+    # Non-CUDA x rejected.
+    with pytest.raises(ValueError, match="CUDA tensor"):
+        mod.run_small_m_gemv(
+            torch.zeros((2, 128), dtype=torch.bfloat16),
+            weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Non-contiguous x rejected.
+    non_contig = _FakeCudaTensor(
+        torch.zeros((128, 2), dtype=torch.bfloat16).t(), ptr=0x1000, dev=dev
+    )
+    with pytest.raises(ValueError, match="contiguous, 8-byte-aligned"):
+        mod.run_small_m_gemv(
+            non_contig,
+            weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Misaligned x rejected.
+    misaligned_x = _FakeCudaTensor(
+        torch.zeros((2, 128), dtype=torch.bfloat16), ptr=0x1002, dev=dev
+    )
+    with pytest.raises(ValueError, match="contiguous, 8-byte-aligned"):
+        mod.run_small_m_gemv(
+            misaligned_x,
+            weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Misaligned suh rejected.
+    bad_suh_weight = SimpleNamespace(
+        in_features=128,
+        out_features=128,
+        trellis=trellis,
+        suh=_FakeCudaTensor(
+            torch.ones((128,), dtype=torch.float16), ptr=0x2002, dev=dev
+        ),
+        svh=svh,
+    )
+    with pytest.raises(ValueError, match="suh must be contiguous and 8-byte aligned"):
+        mod.run_small_m_gemv(
+            x,
+            bad_suh_weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Device context switching + capture guard + output validation.
+    entered_devices = []
+
+    @contextmanager
+    def fake_cuda_device(d):
+        entered_devices.append(d)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        mod.run_small_m_gemv(
+            x,
+            weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=None,
+        )
+    assert entered_devices == [dev]
+
+    # Wrong-shape output rejected via _trellis_dense_buffer.
+    bad_out = _FakeCudaTensor(
+        torch.zeros((2, 256), dtype=torch.bfloat16), ptr=0x7000, dev=dev
+    )
+    with pytest.raises(ValueError, match="output must be contiguous"):
+        mod.run_small_m_gemv(
+            x,
+            weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=bad_out,
+        )
+
+    # Valid call enters torch.cuda.device(x.device) and launches run_compiled.
+    launched = []
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: "fake_stream")
+    monkeypatch.setattr(
+        mod, "run_compiled", lambda compiled, args: launched.append((compiled, args))
+    )
+    monkeypatch.setattr(exec_mod, "_trellis_dense_buffer", lambda *a, **kw: out)
+    marker = object()
+    res = mod.run_small_m_gemv(
+        x,
+        weight,
+        compiled=marker,
+        partials=partials,
+        counters=counters,
+        output=out,
+    )
+    assert res is out
+    assert entered_devices[-1] == dev
+    assert len(launched) == 1 and launched[0][0] is marker

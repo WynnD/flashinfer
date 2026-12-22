@@ -135,7 +135,11 @@ def validate_config(query, config, device):
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _w4a16_num_regs,
     )
-    from ._small_m_gemv import is_small_m_gemv_eligible
+    from ._small_m_gemv import (
+        _SM8X_MAX_SHARED_BYTES,
+        is_small_m_gemv_eligible,
+        small_m_gemv_shared_memory_bytes,
+    )
 
     if isinstance(config, TrellisConfig) and config.backend == "small_m_gemv":
         if (
@@ -145,6 +149,20 @@ def validate_config(query, config, device):
             or config.tile_n != 128
         ):
             raise ValueError("invalid small_m_gemv Trellis launch decision")
+        sm_count = getattr(device, "sm_count", 1)
+        if not isinstance(sm_count, int) or isinstance(sm_count, bool) or sm_count <= 0:
+            sm_count = 1
+        if (
+            small_m_gemv_shared_memory_bytes(
+                m_rows=query.max_rows,
+                size_k=query.in_features,
+                size_n=query.out_features,
+                bits=query.bits,
+                sm_count=sm_count,
+            )
+            > _SM8X_MAX_SHARED_BYTES
+        ):
+            raise ValueError("small_m_gemv Trellis specialization exceeds SMEM budget")
         return
 
     if (

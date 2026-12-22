@@ -20,29 +20,38 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-_HADAMARD_CACHE: dict = {}
 _INV_SQRT_128 = 1.0 / math.sqrt(128.0)
 
 
-def _memoize_hadamard(fn):
-    def wrapper(*args):
-        key = (fn.__name__, args)
-        val = _HADAMARD_CACHE.get(key)
-        if val is None:
-            val = fn(*args)
-            _HADAMARD_CACHE[key] = val
-        return val
-
-    wrapper.__name__ = fn.__name__
-    return wrapper
-
-
-def _cutlass_dtype(dtype: torch.dtype):
+def _cutlass_dtype(dtype: torch.dtype, *, name: str = "tensor"):
     if dtype == torch.float16:
-        return Float16
+        return Float16, "float16"
     if dtype == torch.bfloat16:
-        return BFloat16
-    raise TypeError(f"had_r_128 supports float16 and bfloat16, got {dtype}")
+        return BFloat16, "bfloat16"
+    raise TypeError(f"{name} supports float16 and bfloat16, got {dtype}")
+
+
+def _validate_cuda_tensor(
+    tensor: object,
+    *,
+    name: str,
+    device: torch.device | None = None,
+    align_bytes: int = 8,
+) -> torch.Tensor:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if not tensor.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor, got device={tensor.device}")
+    if device is not None and tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+    if align_bytes > 1 and int(tensor.data_ptr()) % align_bytes != 0:
+        raise ValueError(
+            f"{name} must be {align_bytes}-byte aligned for vectorized access, "
+            f"got data_ptr={tensor.data_ptr():#x}"
+        )
+    return tensor
 
 
 @dsl_user_op
@@ -147,6 +156,13 @@ def _wht128_body(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32
         b2 = p2 - b2 if neg else b2 + p2
         b3 = p3 - b3 if neg else b3 + p3
     return b0, b1, b2, b3
+
+
+@cute.jit
+def _wht128_warp(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32):
+    b0, b1, b2, b3 = _wht128_body(v0, v1, v2, v3, lane)
+    inv = Float32(_INV_SQRT_128)
+    return b0 * inv, b1 * inv, b2 * inv, b3 * inv
 
 
 class Hadamard128Kernel:
@@ -285,47 +301,88 @@ def had_r_128(
     scale: float = 1.0,
 ) -> None:
     """Apply orthonormal 128-point Walsh-Hadamard transform with optional pre/post scale vectors."""
+    _validate_cuda_tensor(inp, name="had_r_128 inp", align_bytes=8)
+    _validate_cuda_tensor(out, name="had_r_128 out", device=inp.device, align_bytes=8)
     if inp.ndim < 1 or inp.shape[-1] % 128 != 0:
         raise ValueError(
             f"had_r_128 requires last dim divisible by 128, got {tuple(inp.shape)}"
         )
-    if not inp.is_contiguous() or not out.is_contiguous():
-        raise ValueError("had_r_128 requires contiguous input and output tensors")
+    if tuple(out.shape) != tuple(inp.shape):
+        raise ValueError(
+            f"had_r_128 requires out.shape == inp.shape, got out={tuple(out.shape)} vs inp={tuple(inp.shape)}"
+        )
+    _, in_name = _cutlass_dtype(inp.dtype, name="had_r_128 inp")
+    _, out_name = _cutlass_dtype(out.dtype, name="had_r_128 out")
+    width = int(inp.shape[-1])
+    pre_sc_name: str | None = None
+    post_sc_name: str | None = None
+    if pre_scale is not None:
+        _validate_cuda_tensor(
+            pre_scale, name="had_r_128 pre_scale", device=inp.device, align_bytes=8
+        )
+        if tuple(pre_scale.shape) != (width,):
+            raise ValueError(
+                f"had_r_128 pre_scale must have shape {(width,)}, got {tuple(pre_scale.shape)}"
+            )
+        _, pre_sc_name = _cutlass_dtype(pre_scale.dtype, name="had_r_128 pre_scale")
+    if post_scale is not None:
+        _validate_cuda_tensor(
+            post_scale, name="had_r_128 post_scale", device=inp.device, align_bytes=8
+        )
+        if tuple(post_scale.shape) != (width,):
+            raise ValueError(
+                f"had_r_128 post_scale must have shape {(width,)}, got {tuple(post_scale.shape)}"
+            )
+        _, post_sc_name = _cutlass_dtype(post_scale.dtype, name="had_r_128 post_scale")
+    if (
+        pre_sc_name is not None
+        and post_sc_name is not None
+        and pre_sc_name != post_sc_name
+    ):
+        raise TypeError(
+            "had_r_128 requires matching pre_scale and post_scale dtypes, "
+            f"got {pre_scale.dtype} and {post_scale.dtype}"
+        )
     if inp.numel() == 0:
         return
-    in_name = "float16" if inp.dtype == torch.float16 else "bfloat16"
-    out_name = "float16" if out.dtype == torch.float16 else "bfloat16"
+    sc_name = (
+        pre_sc_name
+        if pre_sc_name is not None
+        else (post_sc_name if post_sc_name is not None else in_name)
+    )
     ref_scale = (
         pre_scale
         if pre_scale is not None
         else (post_scale if post_scale is not None else inp)
     )
-    sc_name = "float16" if ref_scale.dtype == torch.float16 else "bfloat16"
-    compiled = _compile_hadamard_128(
-        in_name,
-        out_name,
-        sc_name,
-        pre_scale is not None,
-        post_scale is not None,
-        inp.device.index,
-    )
-    num_chunks = inp.numel() // 128
-    chunks_per_row = inp.shape[-1] // 128
-    pre_addr = Int64((pre_scale if pre_scale is not None else ref_scale).data_ptr())
-    post_addr = Int64((post_scale if post_scale is not None else ref_scale).data_ptr())
-    run_compiled(
-        compiled,
-        (
-            Int64(inp.data_ptr()),
-            Int64(out.data_ptr()),
-            pre_addr,
-            post_addr,
-            Int32(num_chunks),
-            Int32(chunks_per_row),
-            Float32(float(scale)),
-            current_cuda_stream(),
-        ),
-    )
+    with torch.cuda.device(inp.device):
+        compiled = _compile_hadamard_128(
+            in_name,
+            out_name,
+            sc_name,
+            pre_scale is not None,
+            post_scale is not None,
+            inp.device.index,
+        )
+        num_chunks = inp.numel() // 128
+        chunks_per_row = width // 128
+        pre_addr = Int64((pre_scale if pre_scale is not None else ref_scale).data_ptr())
+        post_addr = Int64(
+            (post_scale if post_scale is not None else ref_scale).data_ptr()
+        )
+        run_compiled(
+            compiled,
+            (
+                Int64(inp.data_ptr()),
+                Int64(out.data_ptr()),
+                pre_addr,
+                post_addr,
+                Int32(num_chunks),
+                Int32(chunks_per_row),
+                Float32(float(scale)),
+                current_cuda_stream(),
+            ),
+        )
 
 
 had_r_128._supports_mixed_dtype = True
@@ -568,7 +625,7 @@ class Hadamard128ExpertPostReduceKernel:
             )
 
 
-@_memoize_hadamard
+@program_cache(scope="process")
 def _compile_expert_pre(in_dtype_name: str, top_k: int, device_index: int):
     in_dt = Float16 if in_dtype_name == "float16" else BFloat16
     entry = Hadamard128ExpertPreKernel(in_dt, top_k)
@@ -590,7 +647,7 @@ def _compile_expert_pre(in_dtype_name: str, top_k: int, device_index: int):
         )
 
 
-@_memoize_hadamard
+@program_cache(scope="process")
 def _compile_expert_bridge(device_index: int):
     entry = Hadamard128ExpertClampedRelu2BridgeKernel()
     cache_key = ("expert_bridge", device_index)
@@ -614,7 +671,7 @@ def _compile_expert_bridge(device_index: int):
         )
 
 
-@_memoize_hadamard
+@program_cache(scope="process")
 def _compile_expert_post_reduce(out_dtype_name: str, top_k: int, device_index: int):
     out_dt = Float16 if out_dtype_name == "float16" else BFloat16
     entry = Hadamard128ExpertPostReduceKernel(out_dt, top_k)
@@ -643,23 +700,69 @@ def had_r_128_expert_pre(
     suh: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> None:
-    top_k = int(topk_ids.shape[1])
-    in_name = "float16" if inp.dtype == torch.float16 else "bfloat16"
-    compiled = _compile_expert_pre(in_name, top_k, inp.device.index)
-    run_compiled(
-        compiled,
-        (
-            Int64(inp.data_ptr()),
-            Int64(out.data_ptr()),
-            Int64(suh.data_ptr()),
-            make_ptr(
-                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            Int32(inp.shape[0]),
-            Int32(inp.shape[1] // 128),
-            current_cuda_stream(),
-        ),
+    _validate_cuda_tensor(inp, name="had_r_128_expert_pre inp", align_bytes=8)
+    _validate_cuda_tensor(
+        out, name="had_r_128_expert_pre out", device=inp.device, align_bytes=8
     )
+    _validate_cuda_tensor(
+        suh, name="had_r_128_expert_pre suh", device=inp.device, align_bytes=8
+    )
+    _validate_cuda_tensor(
+        topk_ids,
+        name="had_r_128_expert_pre topk_ids",
+        device=inp.device,
+        align_bytes=4,
+    )
+    _, in_name = _cutlass_dtype(inp.dtype, name="had_r_128_expert_pre inp")
+    if out.dtype != torch.float16:
+        raise TypeError(f"had_r_128_expert_pre out must be float16, got {out.dtype}")
+    if suh.dtype != torch.float16:
+        raise TypeError(f"had_r_128_expert_pre suh must be float16, got {suh.dtype}")
+    if topk_ids.dtype != torch.int32:
+        raise TypeError(
+            f"had_r_128_expert_pre topk_ids must be int32, got {topk_ids.dtype}"
+        )
+    if inp.ndim != 2 or inp.shape[1] % 128 != 0:
+        raise ValueError(
+            f"had_r_128_expert_pre requires 2D inp with K % 128 == 0, got {tuple(inp.shape)}"
+        )
+    if (
+        topk_ids.ndim != 2
+        or topk_ids.shape[0] != inp.shape[0]
+        or topk_ids.shape[1] <= 0
+    ):
+        raise ValueError(
+            f"had_r_128_expert_pre topk_ids must have shape [T, top_k] matching T={inp.shape[0]}, "
+            f"got {tuple(topk_ids.shape)}"
+        )
+    top_k = int(topk_ids.shape[1])
+    if tuple(out.shape) != (int(inp.shape[0]) * top_k, int(inp.shape[1])):
+        raise ValueError(
+            f"had_r_128_expert_pre out must have shape {(int(inp.shape[0]) * top_k, int(inp.shape[1]))}, "
+            f"got {tuple(out.shape)}"
+        )
+    if suh.ndim != 2 or suh.shape[1] != inp.shape[1]:
+        raise ValueError(
+            f"had_r_128_expert_pre suh must have shape [E, {inp.shape[1]}], got {tuple(suh.shape)}"
+        )
+    if inp.numel() == 0:
+        return
+    with torch.cuda.device(inp.device):
+        compiled = _compile_expert_pre(in_name, top_k, inp.device.index)
+        run_compiled(
+            compiled,
+            (
+                Int64(inp.data_ptr()),
+                Int64(out.data_ptr()),
+                Int64(suh.data_ptr()),
+                make_ptr(
+                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                Int32(inp.shape[0]),
+                Int32(inp.shape[1] // 128),
+                current_cuda_stream(),
+            ),
+        )
 
 
 def had_r_128_expert_clamped_relu2_bridge(
@@ -670,25 +773,92 @@ def had_r_128_expert_clamped_relu2_bridge(
     topk_ids: torch.Tensor,
     clamp_scale: float = 16.0,
 ) -> None:
-    compiled = _compile_expert_bridge(inp.device.index)
-    cs = float(clamp_scale)
-    run_compiled(
-        compiled,
-        (
-            Int64(inp.data_ptr()),
-            Int64(out.data_ptr()),
-            Int64(w1_svh.data_ptr()),
-            Int64(w2_suh.data_ptr()),
-            make_ptr(
-                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            Int32(inp.shape[0]),
-            Int32(inp.shape[1] // 128),
-            Float32(cs),
-            Float32(1.0 / cs),
-            current_cuda_stream(),
-        ),
+    _validate_cuda_tensor(
+        inp, name="had_r_128_expert_clamped_relu2_bridge inp", align_bytes=8
     )
+    _validate_cuda_tensor(
+        out,
+        name="had_r_128_expert_clamped_relu2_bridge out",
+        device=inp.device,
+        align_bytes=8,
+    )
+    _validate_cuda_tensor(
+        w1_svh,
+        name="had_r_128_expert_clamped_relu2_bridge w1_svh",
+        device=inp.device,
+        align_bytes=8,
+    )
+    _validate_cuda_tensor(
+        w2_suh,
+        name="had_r_128_expert_clamped_relu2_bridge w2_suh",
+        device=inp.device,
+        align_bytes=8,
+    )
+    _validate_cuda_tensor(
+        topk_ids,
+        name="had_r_128_expert_clamped_relu2_bridge topk_ids",
+        device=inp.device,
+        align_bytes=4,
+    )
+    if (
+        inp.dtype != torch.float16
+        or out.dtype != torch.float16
+        or w1_svh.dtype != torch.float16
+        or w2_suh.dtype != torch.float16
+    ):
+        raise TypeError(
+            "had_r_128_expert_clamped_relu2_bridge requires float16 inp, out, w1_svh, and w2_suh"
+        )
+    if topk_ids.dtype != torch.int32:
+        raise TypeError(
+            f"had_r_128_expert_clamped_relu2_bridge topk_ids must be int32, got {topk_ids.dtype}"
+        )
+    if inp.ndim != 2 or inp.shape[1] % 128 != 0 or tuple(out.shape) != tuple(inp.shape):
+        raise ValueError(
+            f"had_r_128_expert_clamped_relu2_bridge requires matching 2D [flat_rows, I] "
+            f"with I % 128 == 0, got inp={tuple(inp.shape)} out={tuple(out.shape)}"
+        )
+    if (
+        w1_svh.ndim != 2
+        or w2_suh.ndim != 2
+        or tuple(w1_svh.shape) != tuple(w2_suh.shape)
+        or w1_svh.shape[1] != inp.shape[1]
+    ):
+        raise ValueError(
+            f"had_r_128_expert_clamped_relu2_bridge requires w1_svh and w2_suh of shape [E, {inp.shape[1]}], "
+            f"got w1_svh={tuple(w1_svh.shape)} w2_suh={tuple(w2_suh.shape)}"
+        )
+    if int(topk_ids.numel()) != int(inp.shape[0]):
+        raise ValueError(
+            f"had_r_128_expert_clamped_relu2_bridge topk_ids numel ({topk_ids.numel()}) "
+            f"must match inp rows ({inp.shape[0]})"
+        )
+    cs = float(clamp_scale)
+    if not math.isfinite(cs) or cs <= 0.0:
+        raise ValueError(
+            f"clamp_scale must be finite and positive, got {clamp_scale!r}"
+        )
+    if inp.numel() == 0:
+        return
+    with torch.cuda.device(inp.device):
+        compiled = _compile_expert_bridge(inp.device.index)
+        run_compiled(
+            compiled,
+            (
+                Int64(inp.data_ptr()),
+                Int64(out.data_ptr()),
+                Int64(w1_svh.data_ptr()),
+                Int64(w2_suh.data_ptr()),
+                make_ptr(
+                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                Int32(inp.shape[0]),
+                Int32(inp.shape[1] // 128),
+                Float32(cs),
+                Float32(1.0 / cs),
+                current_cuda_stream(),
+            ),
+        )
 
 
 def had_r_128_expert_post_reduce(
@@ -698,26 +868,84 @@ def had_r_128_expert_post_reduce(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
 ) -> None:
-    top_k = int(topk_ids.shape[1])
-    out_name = "float16" if out.dtype == torch.float16 else "bfloat16"
-    compiled = _compile_expert_post_reduce(out_name, top_k, inp.device.index)
-    run_compiled(
-        compiled,
-        (
-            Int64(inp.data_ptr()),
-            Int64(out.data_ptr()),
-            Int64(w2_svh.data_ptr()),
-            make_ptr(
-                Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Float32,
-                topk_weights.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            Int32(out.shape[0]),
-            Int32(out.shape[1] // 128),
-            current_cuda_stream(),
-        ),
+    _validate_cuda_tensor(inp, name="had_r_128_expert_post_reduce inp", align_bytes=8)
+    _validate_cuda_tensor(
+        out, name="had_r_128_expert_post_reduce out", device=inp.device, align_bytes=8
     )
+    _validate_cuda_tensor(
+        w2_svh,
+        name="had_r_128_expert_post_reduce w2_svh",
+        device=inp.device,
+        align_bytes=8,
+    )
+    _validate_cuda_tensor(
+        topk_ids,
+        name="had_r_128_expert_post_reduce topk_ids",
+        device=inp.device,
+        align_bytes=4,
+    )
+    _validate_cuda_tensor(
+        topk_weights,
+        name="had_r_128_expert_post_reduce topk_weights",
+        device=inp.device,
+        align_bytes=4,
+    )
+    if inp.dtype != torch.float16 or w2_svh.dtype != torch.float16:
+        raise TypeError("had_r_128_expert_post_reduce requires float16 inp and w2_svh")
+    _, out_name = _cutlass_dtype(out.dtype, name="had_r_128_expert_post_reduce out")
+    if topk_ids.dtype != torch.int32:
+        raise TypeError(
+            f"had_r_128_expert_post_reduce topk_ids must be int32, got {topk_ids.dtype}"
+        )
+    if topk_weights.dtype != torch.float32:
+        raise TypeError(
+            f"had_r_128_expert_post_reduce topk_weights must be float32, got {topk_weights.dtype}"
+        )
+    if out.ndim != 2 or out.shape[1] % 128 != 0:
+        raise ValueError(
+            f"had_r_128_expert_post_reduce requires 2D out with H % 128 == 0, got {tuple(out.shape)}"
+        )
+    if (
+        topk_ids.ndim != 2
+        or topk_ids.shape[0] != out.shape[0]
+        or topk_ids.shape[1] <= 0
+        or tuple(topk_weights.shape) != tuple(topk_ids.shape)
+    ):
+        raise ValueError(
+            f"had_r_128_expert_post_reduce requires matching [T, top_k] topk_ids and topk_weights "
+            f"for T={out.shape[0]}, got ids={tuple(topk_ids.shape)} weights={tuple(topk_weights.shape)}"
+        )
+    top_k = int(topk_ids.shape[1])
+    if tuple(inp.shape) != (int(out.shape[0]) * top_k, int(out.shape[1])):
+        raise ValueError(
+            f"had_r_128_expert_post_reduce inp must have shape {(int(out.shape[0]) * top_k, int(out.shape[1]))}, "
+            f"got {tuple(inp.shape)}"
+        )
+    if w2_svh.ndim != 2 or w2_svh.shape[1] != out.shape[1]:
+        raise ValueError(
+            f"had_r_128_expert_post_reduce w2_svh must have shape [E, {out.shape[1]}], got {tuple(w2_svh.shape)}"
+        )
+    if out.numel() == 0:
+        return
+    with torch.cuda.device(inp.device):
+        compiled = _compile_expert_post_reduce(out_name, top_k, inp.device.index)
+        run_compiled(
+            compiled,
+            (
+                Int64(inp.data_ptr()),
+                Int64(out.data_ptr()),
+                Int64(w2_svh.data_ptr()),
+                make_ptr(
+                    Int32, topk_ids.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                ),
+                make_ptr(
+                    Float32,
+                    topk_weights.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                Int32(out.shape[0]),
+                Int32(out.shape[1] // 128),
+                current_cuda_stream(),
+            ),
+        )
