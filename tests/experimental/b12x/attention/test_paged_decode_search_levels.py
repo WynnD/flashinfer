@@ -11,6 +11,7 @@ from b12x.preparation import (
     FrozenMapping,
     autotune_effort,
 )
+from b12x.preparation._ledger import LEGAL_COUNT_CARTESIAN_LIMIT
 
 
 DEVICE = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120")
@@ -53,6 +54,8 @@ def test_nested_search_and_natural_default_membership(heads, max_q, window, caus
             {
                 "head_splits": default.head_splits,
                 "split_kv": default.split_kv,
+                "max_splits": default.max_splits,
+                "stage_rows": default.stage_rows,
                 "num_stages": default.num_stages,
             }
         )
@@ -64,11 +67,17 @@ def test_nested_search_and_natural_default_membership(heads, max_q, window, caus
         if effort == "off":
             assert selected == {default}
         elif effort == "default":
-            assert len(selected) <= 8
+            compile_keys = {_preparation._compile_key(active, cfg) for cfg in selected}
+            assert len(compile_keys) <= 10
+            assert len(selected) <= 24
         else:
+            plan = _tuning.TUNING.eligible_plan(active, DEVICE)
+            assert plan.cartesian_count <= LEGAL_COUNT_CARTESIAN_LIMIT
+            assert plan.legal_count == len(selected)
             assert {cfg.head_splits for cfg in selected} == {
                 hs for hs in _tuning._head_split_choices(q) if _tuning._rows_fit(q, hs)
             }
+            assert {cfg.stage_rows for cfg in selected} == {16, 32}
         for cfg in selected:
             _tuning.validate_config(active, cfg)
         previous = selected
@@ -85,6 +94,8 @@ def test_audit_restores_legal_slices_but_keeps_row_capacity():
                 {
                     "head_splits": 1,
                     "split_kv": True,
+                    "max_splits": max(2, default.max_splits),
+                    "stage_rows": default.stage_rows,
                     "num_stages": default.num_stages,
                 }
             )
@@ -261,17 +272,20 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
                                 replace(q_b, autotune_effort="off"), gb10
                             )
                         }
-                        def_set = {c for _, c in _tuning.TUNING.choices(q_b, gb10)}
-                        audit_set = {
-                            c
-                            for _, c in _tuning.TUNING.choices(
-                                replace(q_b, autotune_effort="audit"), gb10
-                            )
-                        }
+                        def_entries = tuple(_tuning.TUNING.choices(q_b, gb10))
+                        def_set = {c for _, c in def_entries}
+                        audit_q = replace(q_b, autotune_effort="audit")
+                        audit_space = _tuning.TUNING.parameter_space(audit_q, gb10)
                         assert off_set == {default}
                         assert default in def_set
-                        assert len(def_set) <= 6
-                        assert def_set <= audit_set
+                        compile_keys = {
+                            _preparation._compile_key(q_b, c) for c in def_set
+                        }
+                        assert len(compile_keys) <= 10
+                        assert len(def_set) <= 24
+                        for assign, c in def_entries:
+                            audit_space.validate(assign)
+                            assert _tuning.TUNING.lower(audit_q, gb10, assign) == c
 
 
 def test_sm120_fp8_single_split_budget_defaults_unsplit():
@@ -331,18 +345,26 @@ def test_sm120_fp8_single_split_budget_defaults_unsplit():
                     replace(q_unsplit, autotune_effort="off"), dev
                 )
             } == {cfg}
-            default_choices = {c for _, c in _tuning.TUNING.choices(q_unsplit, dev)}
+            default_entries = tuple(_tuning.TUNING.choices(q_unsplit, dev))
+            default_choices = {c for _, c in default_entries}
             assert cfg in default_choices
-            assert all(not c.split_kv for c in default_choices)
-            assert len(default_choices) <= 6
-            audit = {
-                c
-                for _, c in _tuning.TUNING.choices(
-                    replace(q_unsplit, autotune_effort="audit"), dev
-                )
+            # Dominated single-split merge plans (split_kv=True, max_splits=1) are
+            # never admitted; under-subscribed orphan shapes (work < sm_count) may
+            # race multi-wave split_kv=True with max_splits >= 2.
+            assert all(not c.split_kv or c.max_splits >= 2 for c in default_choices)
+            compile_keys = {
+                _preparation._compile_key(q_unsplit, c) for c in default_choices
             }
-            assert cfg in audit
-            assert {c.split_kv for c in audit} == {False, True}
+            assert len(compile_keys) <= 10
+            audit_q = replace(q_unsplit, autotune_effort="audit")
+            audit_space = _tuning.TUNING.parameter_space(audit_q, dev)
+            for assign, c in default_entries:
+                audit_space.validate(assign)
+                assert _tuning.TUNING.lower(audit_q, dev, assign) == c
+            assert set({k.name: k for k in audit_space.knobs}["split_kv"].values) == {
+                False,
+                True,
+            }
 
             # SM121 always retains head_splits=1 and unsplit.
             cfg_sm121 = _tuning.TUNING.default_config(
