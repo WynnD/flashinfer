@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Contract, offline-compile, and live SM8x parity tests for b12x.comm.pcie."""
+"""Contract, offline-compile, PTX non-regression, and live SM8x tests for b12x.comm.pcie."""
 
 from contextlib import contextmanager
+from importlib import import_module
+import tempfile
+from unittest.mock import Mock
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -44,6 +47,7 @@ def _offline_target(cap: tuple[int, int], sm_count: int = 82):
     prev_keys = dict(b12x_compiler._DEVICE_ARCH_KEYS)
     try:
         b12x_compiler._OFFLINE_COMPILE_DEVICE_ORDINAL = None
+        b12x_compiler._DEVICE_ARCH_KEYS.clear()
         b12x_compiler._configure_offline_compile_target(0, cap, sm_count)
         yield
     finally:
@@ -53,31 +57,93 @@ def _offline_target(cap: tuple[int, int], sm_count: int = 82):
         b12x_compiler._DEVICE_ARCH_KEYS.update(prev_keys)
 
 
+def _offline_compile_factory(
+    monkeypatch,
+    tmp_path,
+    module_name: str,
+    factory_name: str,
+    args: tuple,
+    kwargs: dict | None = None,
+    *,
+    arch: str,
+) -> str:
+    """Invoke a comm/pcie factory with b12x_compile redirected to offline CuTe PTX compilation."""
+    del tmp_path
+    mod = import_module(f"b12x.comm.pcie.{module_name}")
+    captured_ptx: list[str] = []
+
+    def _compile_offline(func, *c_args, **c_kwargs):
+        del c_kwargs
+        with tempfile.TemporaryDirectory(prefix="ptx_") as dump_dir:
+            compiled = cute.compile(
+                func,
+                *c_args,
+                options=f"--gpu-arch {arch} --keep-ptx --dump-dir {dump_dir}",
+                no_jit_engine=True,
+            )
+            ptx = getattr(compiled, "__ptx__", None)
+            if not ptx:
+                from pathlib import Path
+
+                ptx_files = sorted(Path(dump_dir).glob("*.ptx"))
+                assert ptx_files, f"no PTX emitted for {module_name}.{factory_name}"
+                ptx = ptx_files[-1].read_text()
+        captured_ptx.append(ptx)
+        return Mock(__b12x_programs__=())
+
+    monkeypatch.setattr(mod, "b12x_compile", _compile_offline)
+    monkeypatch.setattr(mod, "current_cuda_stream", lambda: cuda.CUstream(0))
+    if hasattr(mod, "raise_if_kernel_resolution_frozen"):
+        monkeypatch.setattr(
+            mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None
+        )
+    factory = getattr(mod, factory_name)
+    target = getattr(factory, "__wrapped__", factory)
+    target(*args, **(kwargs or {}))
+    assert len(captured_ptx) == 1
+    return captured_ptx[0]
+
+
 @pytest.mark.cpu_only
 def test_comm_target_capability_predicates_and_fail_closed(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
-    assert intrinsics.comm_target_capability(None) is None
-    assert intrinsics.comm_target_supports_clusters_and_pdl(None) is False
-    assert intrinsics.comm_target_supports_fp8_hw(None) is False
-    assert intrinsics.comm_launch_cluster(device=None) is None
+    for invalid in (None, "cpu", torch.device("cpu"), "not_a_device", object(), True):
+        assert intrinsics.comm_target_capability(invalid) is None
+        assert intrinsics.comm_target_supports_clusters(invalid) is False
+        assert intrinsics.comm_target_supports_pdl(invalid) is False
+        assert intrinsics.comm_target_supports_native_bf16x2_add(invalid) is False
+        assert intrinsics.comm_target_supports_acquire_fence(invalid) is False
+        assert intrinsics.comm_target_supports_fp8_hw(invalid) is False
+        assert intrinsics.comm_launch_cluster(device=invalid) is None
 
     for dev in (SM80_A100, SM86_3090):
         assert intrinsics.comm_target_capability(dev) == dev.compute_capability
-        assert intrinsics.comm_target_supports_clusters_and_pdl(dev) is False
+        assert intrinsics.comm_target_supports_clusters(dev) is False
+        assert intrinsics.comm_target_supports_pdl(dev) is False
+        assert intrinsics.comm_target_supports_native_bf16x2_add(dev) is False
+        assert intrinsics.comm_target_supports_acquire_fence(dev) is False
         assert intrinsics.comm_target_supports_fp8_hw(dev) is False
         assert intrinsics.comm_launch_cluster(device=dev) is None
+        with pytest.raises(ValueError, match="multi-CTA cluster"):
+            intrinsics.comm_launch_cluster((8, 1, 1), device=dev)
         assert pairwise_device(dev) is False
 
     assert intrinsics.comm_target_capability(SM89_4090) == (8, 9)
-    assert intrinsics.comm_target_supports_clusters_and_pdl(SM89_4090) is False
+    assert intrinsics.comm_target_supports_clusters(SM89_4090) is False
+    assert intrinsics.comm_target_supports_pdl(SM89_4090) is False
+    assert intrinsics.comm_target_supports_native_bf16x2_add(SM89_4090) is False
+    assert intrinsics.comm_target_supports_acquire_fence(SM89_4090) is False
     assert intrinsics.comm_target_supports_fp8_hw(SM89_4090) is True
     assert intrinsics.comm_launch_cluster(device=SM89_4090) is None
     assert pairwise_device(SM89_4090) is False
 
     for dev in (SM120_6000, SM121_GB10):
         assert intrinsics.comm_target_capability(dev) == dev.compute_capability
-        assert intrinsics.comm_target_supports_clusters_and_pdl(dev) is True
+        assert intrinsics.comm_target_supports_clusters(dev) is True
+        assert intrinsics.comm_target_supports_pdl(dev) is True
+        assert intrinsics.comm_target_supports_native_bf16x2_add(dev) is True
+        assert intrinsics.comm_target_supports_acquire_fence(dev) is True
         assert intrinsics.comm_target_supports_fp8_hw(dev) is True
         assert intrinsics.comm_launch_cluster(device=dev) == (1, 1, 1)
         assert intrinsics.comm_launch_cluster((8, 1, 1), device=dev) == (8, 1, 1)
@@ -89,31 +155,62 @@ def test_comm_target_capability_respects_offline_compile_target(monkeypatch):
 
     with _offline_target((8, 6), 82):
         assert intrinsics.comm_target_capability() == (8, 6)
-        assert intrinsics.comm_target_supports_clusters_and_pdl() is False
+        assert intrinsics.comm_target_supports_clusters() is False
+        assert intrinsics.comm_target_supports_pdl() is False
+        assert intrinsics.comm_target_supports_native_bf16x2_add() is False
+        assert intrinsics.comm_target_supports_acquire_fence() is False
         assert intrinsics.comm_target_supports_fp8_hw() is False
         assert intrinsics.comm_launch_cluster() is None
 
     with _offline_target((8, 9), 128):
         assert intrinsics.comm_target_capability() == (8, 9)
-        assert intrinsics.comm_target_supports_clusters_and_pdl() is False
+        assert intrinsics.comm_target_supports_clusters() is False
+        assert intrinsics.comm_target_supports_pdl() is False
         assert intrinsics.comm_target_supports_fp8_hw() is True
         assert intrinsics.comm_launch_cluster() is None
 
     with _offline_target((12, 0), 188):
         assert intrinsics.comm_target_capability() == (12, 0)
-        assert intrinsics.comm_target_supports_clusters_and_pdl() is True
+        assert intrinsics.comm_target_supports_clusters() is True
+        assert intrinsics.comm_target_supports_pdl() is True
+        assert intrinsics.comm_target_supports_native_bf16x2_add() is True
+        assert intrinsics.comm_target_supports_acquire_fence() is True
         assert intrinsics.comm_target_supports_fp8_hw() is True
         assert intrinsics.comm_launch_cluster() == (1, 1, 1)
 
 
 @pytest.mark.cpu_only
-def test_pcie_is_supported_accepts_sm8x_and_sm12x_with_multi_gpu(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+def test_offline_worker_survives_clear_compile_cache(monkeypatch):
+    """Clearing _DEVICE_ARCH_KEYS inside an offline worker must not downgrade SM120."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
-        pcie_api,
-        "is_b12x",
-        lambda dev=None: intrinsics.comm_target_capability(dev) in ((12, 0), (12, 1)),
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: (12, 0),
+    )
+
+    with _offline_target((12, 0), 188):
+        b12x_compiler.clear_compile_cache()
+        assert b12x_compiler._DEVICE_ARCH_KEYS == {}
+        assert intrinsics.comm_target_capability() == (12, 0)
+        assert intrinsics.comm_target_supports_clusters() is True
+        assert intrinsics.comm_target_supports_pdl() is True
+        assert intrinsics.comm_launch_cluster() == (1, 1, 1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cuda_available", [False, True])
+def test_pcie_is_supported_accepts_sm8x_and_sm12x_with_multi_gpu(
+    monkeypatch, cuda_available
+):
+    """Verify is_supported handles DeviceIdentity, strings, and ordinals on both CPU and CUDA hosts."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda dev=None: (8, 6) if dev in (None, 0) else (12, 0),
     )
 
     for dev in (SM80_A100, SM86_3090, SM89_4090, SM120_6000, SM121_GB10):
@@ -121,7 +218,10 @@ def test_pcie_is_supported_accepts_sm8x_and_sm12x_with_multi_gpu(monkeypatch):
 
     sm75 = DeviceIdentity("nvidia", (7, 5), 68, "RTX 2080 Ti")
     assert pcie_api.is_supported(sm75) is False
-    assert pcie_api.is_supported(None) is False
+    assert pcie_api.is_supported("cpu") is False
+    assert pcie_api.is_supported("not_a_device") is False
+    assert pcie_api.is_supported(object()) is False
+    assert pcie_api.is_supported(None) is cuda_available
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     assert pcie_api.is_supported(SM86_3090) is False
@@ -129,9 +229,11 @@ def test_pcie_is_supported_accepts_sm8x_and_sm12x_with_multi_gpu(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_sm8x_pdl_and_pairwise_cluster_guards(monkeypatch):
+def test_sm8x_pdl_and_pairwise_cluster_guards(monkeypatch, tmp_path):
+    from b12x._lib.utils.pointers import make_ptr
     from b12x.comm.pcie._dcp_a2a_cute import _LseReduceScatterLaunch
     from b12x.comm.pcie._oneshot_cute import _OneshotLaunch, _oneshot_process_key
+    from b12x.comm.pcie._phased_gather_cute import PhasedGather
     from b12x.comm.pcie._twoshot_bf16_cute import (
         _TwoShotBf16Launch,
         _TwoShotPullAllReduceLaunch,
@@ -139,6 +241,16 @@ def test_sm8x_pdl_and_pairwise_cluster_guards(monkeypatch):
     from b12x.comm.pcie._wire_mxfp8_cute import _WireMxfp8RSAGLaunch
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    # Constructors succeed without CUDA so KernelCompileSpec planning works offline.
+    ts_pairwise = _TwoShotBf16Launch(
+        "reduce_scatter", 4, 0, False, 0, 128, 128, pairwise=True
+    )
+    lse_pairwise = _LseReduceScatterLaunch(4, 0, "bf16", 128, False, pairwise=True)
+    phased = PhasedGather(4, 0, 16, 128, 8, 1, True)
+    assert ts_pairwise._pairwise is True
+    assert lse_pairwise._pairwise is True
+    assert phased.blocks == 8
 
     with _offline_target((8, 6), 82):
         oneshot = _OneshotLaunch(
@@ -181,12 +293,43 @@ def test_sm8x_pdl_and_pairwise_cluster_guards(monkeypatch):
         )
         assert wire._release_dependents is False
 
+        # All three 8-CTA cluster kernels reject SM86 consistently at CuTe trace/compile time.
         with pytest.raises(ValueError, match="pairwise 8-CTA cluster"):
-            _TwoShotBf16Launch(
-                "reduce_scatter", 4, 0, False, 0, 128, 128, pairwise=True
+            _offline_compile_factory(
+                monkeypatch,
+                tmp_path,
+                "_twoshot_bf16_cute",
+                "get_twoshot_bf16_launcher",
+                ("reduce_scatter", 4, 0, False, 0, 128, 128, 0, True),
+                arch="sm_86",
             )
         with pytest.raises(ValueError, match="pairwise 8-CTA cluster"):
-            _LseReduceScatterLaunch(4, 0, "bf16", 128, False, pairwise=True)
+            _offline_compile_factory(
+                monkeypatch,
+                tmp_path,
+                "_dcp_a2a_cute",
+                "_get_compiled_lse_reduce_scatter",
+                (4, 0, "bf16", 128, False, True),
+                arch="sm_86",
+            )
+        u8_ptr = make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+        u32_ptr = make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+        with pytest.raises(ValueError, match="phased 8-CTA cluster"):
+            cute.compile(
+                phased,
+                u8_ptr,
+                u8_ptr,
+                u32_ptr,
+                tuple(u8_ptr for _ in range(4)),
+                tuple(u32_ptr for _ in range(4)),
+                Int32(1),
+                Int64(64),
+                Int64(0),
+                Int64(0),
+                cuda.CUstream(0),
+                options=f"--gpu-arch sm_86 --keep-ptx --dump-dir {tmp_path}",
+                no_jit_engine=True,
+            )
 
     with _offline_target((12, 0), 188):
         oneshot_sm120 = _OneshotLaunch(
@@ -212,6 +355,411 @@ def test_sm8x_pdl_and_pairwise_cluster_guards(monkeypatch):
             release_dependents=True,
         )
         assert wire_sm120._release_dependents is True
+
+        # Pairwise and phased 8-CTA cluster kernels continue to compile cleanly on SM120.
+        ptx_ts_pw = _offline_compile_factory(
+            monkeypatch,
+            tmp_path,
+            "_twoshot_bf16_cute",
+            "get_twoshot_bf16_launcher",
+            ("reduce_scatter", 4, 0, False, 0, 128, 128, 0, True),
+            arch="sm_120a",
+        )
+        assert ".target sm_120a" in ptx_ts_pw
+        ptx_lse_pw = _offline_compile_factory(
+            monkeypatch,
+            tmp_path,
+            "_dcp_a2a_cute",
+            "_get_compiled_lse_reduce_scatter",
+            (4, 0, "bf16", 128, False, True),
+            arch="sm_120a",
+        )
+        assert ".target sm_120a" in ptx_lse_pw
+        with tempfile.TemporaryDirectory(prefix="ptx_") as dump_dir:
+            compiled_phased = cute.compile(
+                phased,
+                u8_ptr,
+                u8_ptr,
+                u32_ptr,
+                tuple(u8_ptr for _ in range(4)),
+                tuple(u32_ptr for _ in range(4)),
+                Int32(1),
+                Int64(64),
+                Int64(0),
+                Int64(0),
+                cuda.CUstream(0),
+                options=f"--gpu-arch sm_120a --keep-ptx --dump-dir {dump_dir}",
+                no_jit_engine=True,
+            )
+            assert ".target sm_120a" in compiled_phased.__ptx__
+
+
+@pytest.mark.cpu_only
+def test_explicit_device_index_binds_compile_target_consistently(monkeypatch):
+    """Explicit device_index must bind launch flags, cache keys, and implicit codegen capability."""
+    from b12x.comm.pcie import _oneshot_cute as oneshot_mod
+    from b12x.comm.pcie import _twoshot_bf16_cute as ts_mod
+    from b12x.comm.pcie import _wire_mxfp8_cute as wire_mod
+
+    caps = {0: (8, 6), 1: (12, 0)}
+    active_cuda_device = [0]
+
+    class _FakeCudaDevice:
+        def __init__(self, idx):
+            self._idx = int(idx)
+            self._prev = None
+
+        def __enter__(self):
+            self._prev = active_cuda_device[0]
+            active_cuda_device[0] = self._idx
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            active_cuda_device[0] = self._prev
+            return False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_cuda_device[0])
+    monkeypatch.setattr(torch.cuda, "device", _FakeCudaDevice)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda dev=None: caps[active_cuda_device[0] if dev is None else int(dev)],
+    )
+
+    records: list[tuple[str, int, tuple[int, int] | None, bool, object]] = []
+
+    def _make_fake_compile(tag: str):
+        def _fake(launch, *args, **kwargs):
+            del args
+            pdl_flag = getattr(
+                launch, "_pdl", getattr(launch, "_release_dependents", False)
+            )
+            records.append(
+                (
+                    tag,
+                    active_cuda_device[0],
+                    intrinsics.comm_target_capability(None),
+                    bool(pdl_flag),
+                    kwargs.get("compile_spec"),
+                )
+            )
+            return Mock(__b12x_programs__=())
+
+        return _fake
+
+    for mod, tag in (
+        (oneshot_mod, "oneshot"),
+        (ts_mod, "twoshot_bf16"),
+        (wire_mod, "wire_mxfp8"),
+    ):
+        monkeypatch.setattr(mod, "b12x_compile", _make_fake_compile(tag))
+        monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+        monkeypatch.setattr(
+            mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None
+        )
+
+    oneshot_mod.get_oneshot_launcher.cache_clear()
+    ts_mod.get_twoshot_bf16_allreduce_launcher.cache_clear()
+    wire_mod._compiled_wire_mxfp8_rsag.cache_clear()
+    try:
+        # current_device is 0 (SM86); request compilation for device 1 (SM120) and device 0 (SM86).
+        for dev_idx, expected_cap, expected_pdl in (
+            (1, (12, 0), True),
+            (0, (8, 6), False),
+        ):
+            records.clear()
+            oneshot_mod.get_oneshot_launcher(
+                "bfloat16",
+                2,
+                0,
+                True,
+                False,
+                0,
+                "pull",
+                128,
+                dev_idx,
+                has_addend=True,
+                use_pdl=True,
+            )
+            assert oneshot_mod.is_oneshot_launcher_prepared(
+                "bfloat16",
+                2,
+                0,
+                True,
+                False,
+                0,
+                "pull",
+                128,
+                dev_idx,
+                has_addend=True,
+                use_pdl=True,
+            )
+            ts_mod.get_twoshot_bf16_allreduce_launcher(
+                2, 0, False, 0, 128, 128, dev_idx, has_addend=True, use_pdl=True
+            )
+            wire_mod.get_wire_mxfp8_rsag_launcher(
+                world_size=2,
+                rank=0,
+                rs_wire="mxfp8",
+                row_elems=128,
+                release_dependents=True,
+                device=dev_idx,
+            )
+            assert len(records) == 3
+            for tag, cuda_dev, codegen_cap, pdl_flag, spec in records:
+                assert cuda_dev == dev_idx, tag
+                assert codegen_cap == expected_cap, tag
+                assert pdl_flag is expected_pdl, tag
+                assert spec is not None, tag
+            assert active_cuda_device[0] == 0
+    finally:
+        oneshot_mod.get_oneshot_launcher.cache_clear()
+        ts_mod.get_twoshot_bf16_allreduce_launcher.cache_clear()
+        wire_mod._compiled_wire_mxfp8_rsag.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_offline_ptx_sm86_sm89_sm120_codegen_contract(monkeypatch, tmp_path):
+    """Verify lowered SM86/SM89 PTX and unchanged SM120 PTX (fences, add_bf16x2, FP8, PDL)."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    # 1. Oneshot BF16 pull (has_addend=True, use_pdl=True): PDL + add_bf16x2 + _fence_acquire_sys.
+    with _offline_target((8, 6), 82):
+        ptx_os_sm86 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "os_sm86",
+            "_oneshot_cute",
+            "get_oneshot_launcher",
+            ("bfloat16", 2, 0, True, False, 0, "pull", 128, 0),
+            {"has_addend": True, "use_pdl": True},
+            arch="sm_86",
+        )
+    assert ".target sm_86" in ptx_os_sm86
+    assert "griddepcontrol" not in ptx_os_sm86
+    assert "add.rn.bf16x2" not in ptx_os_sm86
+    assert "cvt.rn.bf16x2.f32" in ptx_os_sm86
+    assert "fence.acquire.sys" not in ptx_os_sm86
+    assert "fence.acq_rel.sys" in ptx_os_sm86
+    assert "fence.acquire.gpu" not in ptx_os_sm86
+
+    with _offline_target((12, 0), 188):
+        ptx_os_sm120 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "os_sm120",
+            "_oneshot_cute",
+            "get_oneshot_launcher",
+            ("bfloat16", 2, 0, True, False, 0, "pull", 128, 0),
+            {"has_addend": True, "use_pdl": True},
+            arch="sm_120a",
+        )
+    assert ".target sm_120a" in ptx_os_sm120
+    assert "griddepcontrol" in ptx_os_sm120
+    assert "add.rn.bf16x2" in ptx_os_sm120
+    assert "fence.acquire.sys" in ptx_os_sm120
+
+    # 2. Two-shot BF16 reduce_scatter with device_slot_selection=True: graph_epoch_arrive_serialized.
+    with _offline_target((8, 6), 82):
+        ptx_ts_sm86 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "ts_sm86",
+            "_twoshot_bf16_cute",
+            "get_twoshot_bf16_launcher",
+            ("reduce_scatter", 4, 0, True, 0, 128, 128, 0, False),
+            arch="sm_86",
+        )
+    assert "fence.acquire.gpu" not in ptx_ts_sm86
+    assert "fence.acq_rel.gpu" in ptx_ts_sm86
+
+    with _offline_target((12, 0), 188):
+        ptx_ts_sm120 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "ts_sm120",
+            "_twoshot_bf16_cute",
+            "get_twoshot_bf16_launcher",
+            ("reduce_scatter", 4, 0, True, 0, 128, 128, 0, False),
+            arch="sm_120a",
+        )
+    assert "fence.acquire.gpu" in ptx_ts_sm120
+
+    # 3. Wire MXFP8 RS+RMSNorm+AG: software E4M3FN on SM86 vs hardware E4M3FN on SM89 & SM120,
+    #    plus release_dependents (griddepcontrol.launch_dependents) on SM120 only.
+    wire_args = (
+        4,
+        0,
+        "mxfp8",
+        128,
+        True,
+        True,
+        True,
+        True,
+        False,
+        256,
+        False,
+        True,
+        0,
+    )
+    with _offline_target((8, 6), 82):
+        ptx_wire_sm86 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "wire_sm86",
+            "_wire_mxfp8_cute",
+            "_compiled_wire_mxfp8_rsag",
+            wire_args,
+            arch="sm_86",
+        )
+    assert "cvt.rn.satfinite.e4m3x2.f32" not in ptx_wire_sm86
+    assert "cvt.rn.f16x2.e4m3x2" not in ptx_wire_sm86
+    assert "griddepcontrol" not in ptx_wire_sm86
+    assert "0f46800000" in ptx_wire_sm86
+
+    with _offline_target((8, 9), 128):
+        ptx_wire_sm89 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "wire_sm89",
+            "_wire_mxfp8_cute",
+            "_compiled_wire_mxfp8_rsag",
+            wire_args,
+            arch="sm_89",
+        )
+    assert "cvt.rn.satfinite.e4m3x2.f32" in ptx_wire_sm89
+    assert "cvt.rn.f16x2.e4m3x2" in ptx_wire_sm89
+    assert "griddepcontrol" not in ptx_wire_sm89
+
+    with _offline_target((12, 0), 188):
+        ptx_wire_sm120 = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / "wire_sm120",
+            "_wire_mxfp8_cute",
+            "_compiled_wire_mxfp8_rsag",
+            wire_args,
+            arch="sm_120a",
+        )
+    assert "cvt.rn.satfinite.e4m3x2.f32" in ptx_wire_sm120
+    assert "cvt.rn.f16x2.e4m3x2" in ptx_wire_sm120
+    assert "griddepcontrol" in ptx_wire_sm120
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case_id,module,factory,args,kwargs",
+    [
+        (
+            "dcp_a2a_lse_rs",
+            "_dcp_a2a_cute",
+            "_get_compiled_lse_reduce_scatter",
+            (4, 0, "bf16", 128, False, False),
+            {},
+        ),
+        (
+            "dma_quant_mx",
+            "_dma_kernels",
+            "_compiled_quant",
+            ("mx",),
+            {},
+        ),
+        (
+            "dma_dequant_mx",
+            "_dma_kernels",
+            "_compiled_dequant_store",
+            ("mx",),
+            {},
+        ),
+        (
+            "hierarchical",
+            "_hierarchical_cute",
+            "get_hierarchical_launcher",
+            (9, 0, 0),
+            {"threads": 128},
+        ),
+        (
+            "island_rs",
+            "_island_rs_cute",
+            "get_island_rs_launcher",
+            (16, 0, 0),
+            {"threads": 128},
+        ),
+        (
+            "dcp_kv_gather",
+            "_dcp_kv_gather_cute",
+            "_get_compiled_kv_gather",
+            (4, 0, 512, 288, 256, False, True, 0),
+            {},
+        ),
+        (
+            "dcp_kv_reconstruct",
+            "_dcp_kv_reconstruct_cute",
+            "_get_compiled_dcp_kv_reconstruct",
+            (4, 0, 256, False, False, 0),
+            {},
+        ),
+        (
+            "dcp_topk",
+            "_dcp_topk_cute",
+            "_get_compiled_topk_stage",
+            (4, 0, 16, 128, False),
+            {},
+        ),
+        (
+            "tp8_ro_norm3584",
+            "_tp8_ro_fused_cute",
+            "get_tp8_ro_norm3584_launcher",
+            (0, 4, 8, 128, "remote_push_full", True, 0, 0),
+            {},
+        ),
+        (
+            "sm_allgather",
+            "_sm_allgather_cute",
+            "_get_compiled_sm_p2p_all_gather",
+            (4, 0, 256, 0),
+            {},
+        ),
+        (
+            "twoshot_fp8",
+            "_twoshot_cute",
+            "get_twoshot_launcher",
+            ("reduce_scatter", 4, 0, False, 0, 128, 128, 0),
+            {},
+        ),
+        (
+            "twoshot_bf16_pull_ar",
+            "_twoshot_bf16_cute",
+            "get_twoshot_bf16_allreduce_launcher",
+            (4, 0, False, 0, 128, 128, 0),
+            {"has_addend": True, "use_pdl": True},
+        ),
+        (
+            "vocab_argmax",
+            "_vocab_argmax_cute",
+            "get_vocab_argmax_launcher",
+            (8, 0, 0),
+            {"wait_nanosleep_cycles": 0},
+        ),
+    ],
+)
+def test_offline_sm86_compile_all_modified_comm_modules(
+    monkeypatch, tmp_path, case_id, module, factory, args, kwargs
+):
+    """Compile every non-clustered modified comm/pcie module cleanly to sm_86 PTX/cubin."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with _offline_target((8, 6), 82):
+        ptx = _offline_compile_factory(
+            monkeypatch,
+            tmp_path / case_id,
+            module,
+            factory,
+            args,
+            kwargs,
+            arch="sm_86",
+        )
+    assert ".target sm_86" in ptx
+    assert "fence.acquire.gpu" not in ptx
+    assert "fence.acquire.sys" not in ptx
+    assert "add.rn.bf16x2" not in ptx
+    assert "griddepcontrol" not in ptx
+    assert "cvt.rn.satfinite.e4m3x2.f32" not in ptx
+    assert "cvt.rn.f16x2.e4m3x2" not in ptx
 
 
 def _is_sm8x_cuda() -> bool:
@@ -483,7 +1031,7 @@ def test_sm8x_live_add_bf16x2_and_fp8_conversions_bit_exact():
         f32_decoded[~dec_nan].view(torch.uint32), ref_dec[~dec_nan].view(torch.uint32)
     )
 
-    # Verify FP32 -> E4M3FN encodes bit-exact (handling Inf saturation to ±448.0 per PTX .satfinite)
+    # Verify FP32 -> E4M3FN encodes bit-exact (handling Inf saturation to +-448.0 per PTX .satfinite)
     clamped_ref = f32_in.clamp(-448.0, 448.0)
     clamped_ref = torch.where(torch.isnan(f32_in), f32_in, clamped_ref)
     ref_enc = clamped_ref.to(torch.float8_e4m3fn).view(torch.uint8)

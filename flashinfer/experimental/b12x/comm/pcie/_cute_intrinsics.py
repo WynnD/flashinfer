@@ -9,13 +9,18 @@ the surrounding kernels remain in Python/CuTe DSL.
 
 from __future__ import annotations
 
-import sys
+from contextlib import contextmanager
+import threading
 from typing import Tuple
 
+from b12x._lib.compiler import has_offline_compile_target, target_compute_capability
 from cutlass import Float32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
+
+
+_TARGET_DEVICE_LOCAL = threading.local()
 
 
 def _valid_capability(value: object) -> tuple[int, int] | None:
@@ -28,12 +33,53 @@ def _valid_capability(value: object) -> tuple[int, int] | None:
     return None
 
 
+@contextmanager
+def comm_target_device_context(device: object = None):
+    """Bind an explicit target device across capability checks and CuTe compilation.
+
+    Sets a thread-local target device override for ``comm_target_capability(None)``
+    and, on live CUDA hosts with a valid ordinal, enters ``torch.cuda.device(ordinal)``
+    so ``b12x_compile`` and emitted PTX resolve from the same device as cache keys.
+    """
+    prev = getattr(_TARGET_DEVICE_LOCAL, "device", None)
+    _TARGET_DEVICE_LOCAL.device = device
+    cuda_ctx = None
+    try:
+        if (
+            device is not None
+            and not has_offline_compile_target()
+            and torch.cuda.is_available()
+        ):
+            ordinal: int | None = None
+            if isinstance(device, int) and not isinstance(device, bool):
+                ordinal = int(device)
+            elif isinstance(device, (torch.device, str)):
+                try:
+                    dev = torch.device(device)
+                    if dev.type == "cuda":
+                        ordinal = dev.index
+                except (RuntimeError, TypeError, ValueError):
+                    ordinal = None
+            if ordinal is not None and 0 <= ordinal < torch.cuda.device_count():
+                cuda_ctx = torch.cuda.device(ordinal)
+                cuda_ctx.__enter__()
+        yield
+    finally:
+        if cuda_ctx is not None:
+            cuda_ctx.__exit__(None, None, None)
+        _TARGET_DEVICE_LOCAL.device = prev
+
+
 def comm_target_capability(device: object = None) -> tuple[int, int] | None:
     """Resolve the target ``(major, minor)`` capability, failing closed to ``None``.
 
-    Checks explicit device capability attributes, active offline compile targets
-    in ``b12x._lib.compiler``, and live ``torch.cuda.get_device_capability``.
+    Checks explicit device capability attributes, any active
+    ``comm_target_device_context`` binding, pinned offline compile targets in
+    ``b12x._lib.compiler``, and live ``torch.cuda.get_device_capability``.
     """
+    if device is None:
+        device = getattr(_TARGET_DEVICE_LOCAL, "device", None)
+
     if device is not None:
         cap = _valid_capability(getattr(device, "compute_capability", None))
         if cap is not None:
@@ -45,42 +91,44 @@ def comm_target_capability(device: object = None) -> tuple[int, int] | None:
                 return cap
 
     ordinal: int | None = None
-    if isinstance(device, int) and not isinstance(device, bool):
+    if device is None:
+        ordinal = None
+    elif isinstance(device, int) and not isinstance(device, bool):
         ordinal = int(device)
     elif isinstance(device, (torch.device, str)):
-        dev = torch.device(device)
+        try:
+            dev = torch.device(device)
+        except (RuntimeError, TypeError, ValueError):
+            return None
         if dev.type != "cuda":
             return None
         ordinal = dev.index
-
-    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
-        "flashinfer.experimental.b12x._lib.compiler"
-    )
-    if compiler is not None:
-        offline_ordinal = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
-        if offline_ordinal is not None:
-            target_ord = int(offline_ordinal) if ordinal is None else int(ordinal)
-            arch_keys = getattr(compiler, "_DEVICE_ARCH_KEYS", None)
-            if isinstance(arch_keys, dict):
-                arch_key = arch_keys.get(target_ord)
-                if arch_key is None and target_ord != int(offline_ordinal):
-                    arch_key = arch_keys.get(int(offline_ordinal))
-                if arch_key is not None and len(arch_key) >= 2:
-                    return _valid_capability(arch_key[1])
-            return None
-
-    if not torch.cuda.is_available():
-        return None
-    try:
-        target = torch.cuda.current_device() if ordinal is None else ordinal
-        cap = torch.cuda.get_device_capability(target)
-        return (int(cap[0]), int(cap[1]))
-    except (AssertionError, RuntimeError, TypeError, ValueError):
+    else:
         return None
 
+    return target_compute_capability(ordinal)
 
-def comm_target_supports_clusters_and_pdl(device: object = None) -> bool:
-    """Return True when the target architecture supports CTA clusters, PDL, and native bf16x2 add."""
+
+def comm_target_supports_clusters(device: object = None) -> bool:
+    """Return True when the target architecture supports CTA clusters (major >= 9)."""
+    cap = comm_target_capability(device)
+    return cap is not None and cap[0] >= 9
+
+
+def comm_target_supports_pdl(device: object = None) -> bool:
+    """Return True when the target architecture supports Programmatic Dependent Launch (major >= 9)."""
+    cap = comm_target_capability(device)
+    return cap is not None and cap[0] >= 9
+
+
+def comm_target_supports_native_bf16x2_add(device: object = None) -> bool:
+    """Return True when the target architecture supports native ``add.rn.bf16x2`` (major >= 9)."""
+    cap = comm_target_capability(device)
+    return cap is not None and cap[0] >= 9
+
+
+def comm_target_supports_acquire_fence(device: object = None) -> bool:
+    """Return True when the target architecture supports acquire-only PTX fences (major >= 9)."""
     cap = comm_target_capability(device)
     return cap is not None and cap[0] >= 9
 
@@ -96,8 +144,19 @@ def comm_launch_cluster(
     *,
     device: object = None,
 ) -> tuple[int, int, int] | None:
-    """Return ``cluster`` on cluster-capable targets (major >= 9), else ``None``."""
-    return cluster if comm_target_supports_clusters_and_pdl(device) else None
+    """Return ``cluster`` on cluster-capable targets (major >= 9).
+
+    Omits singleton ``(1, 1, 1)`` cluster metadata on ``major < 9`` and fails
+    closed with ``ValueError`` if a multi-CTA cluster is requested on a
+    non-cluster target.
+    """
+    if comm_target_supports_clusters(device):
+        return cluster
+    if cluster != (1, 1, 1):
+        raise ValueError(
+            f"multi-CTA cluster {cluster} requires a cluster-capable GPU (major >= 9)"
+        )
+    return None
 
 
 @dsl_user_op
@@ -395,7 +454,7 @@ def add_f16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def add_bf16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two packed BF16 lanes with round-to-nearest semantics."""
-    if comm_target_supports_clusters_and_pdl():
+    if comm_target_supports_native_bf16x2_add():
         return Uint32(
             llvm.inline_asm(
                 T.i32(),
@@ -873,11 +932,12 @@ def graph_epoch_arrive_serialized(
     completed their ``ld.relaxed.gpu.global`` epoch load and passed
     ``sync_threads_after_u32``.  ``atom.release.gpu.global.inc`` releases
     every arriving CTA's prior epoch loads into the arrival counter's release
-    sequence; the final CTA executes ``fence.acquire.gpu`` before its
-    ``st.relaxed.gpu.global`` epoch update, establishing GPU-scope
-    happens-before without invalidating L1 caches on non-final CTAs.
-    Same-stream kernel execution ordering publishes the updated epoch before
-    the next launch.
+    sequence; the final CTA executes ``fence.acquire.gpu`` on ``major >= 9``
+    (or ``fence.acq_rel.gpu`` on ``major < 9``, where acquire-only fences are
+    unavailable) before its ``st.relaxed.gpu.global`` epoch update,
+    establishing GPU-scope happens-before without invalidating L1 caches on
+    non-final CTAs. Same-stream kernel execution ordering publishes the updated
+    epoch before the next launch.
     """
 
     ptx = """
@@ -895,7 +955,7 @@ def graph_epoch_arrive_serialized(
         serialized_epoch_arrive_done:
         }
         """
-    if not comm_target_supports_clusters_and_pdl():
+    if not comm_target_supports_acquire_fence():
         ptx = ptx.replace("fence.acquire.gpu;", "fence.acq_rel.gpu;")
     llvm.inline_asm(
         None,
@@ -929,11 +989,13 @@ def plain_graph_epoch_arrive(
     completed their ``ld.relaxed.gpu.global`` epoch load and passed
     ``sync_threads_after_u32``.  ``atom.release.gpu.global.inc`` releases
     every CTA's epoch loads into the arrival counter's release sequence; the
-    final CTA executes ``fence.acquire.gpu`` before its
-    ``st.relaxed.gpu.global`` epoch advance, establishing GPU-scope
-    happens-before without issuing an L1 invalidation on non-final CTAs.
-    The final epoch's kernel drains peers and clears both incoming slots
-    before returning.  Pull and fused collectives use separate counters.
+    final CTA executes ``fence.acquire.gpu`` on ``major >= 9`` (or
+    ``fence.acq_rel.gpu`` on ``major < 9``, where acquire-only fences are
+    unavailable) before its ``st.relaxed.gpu.global`` epoch advance,
+    establishing GPU-scope happens-before without issuing an L1 invalidation on
+    non-final CTAs. The final epoch's kernel drains peers and clears both
+    incoming slots before returning. Pull and fused collectives use separate
+    counters.
     """
 
     ptx = """
@@ -953,7 +1015,7 @@ def plain_graph_epoch_arrive(
         plain_epoch_arrive_done:
         }
         """
-    if not comm_target_supports_clusters_and_pdl():
+    if not comm_target_supports_acquire_fence():
         ptx = ptx.replace("fence.acquire.gpu;", "fence.acq_rel.gpu;")
     llvm.inline_asm(
         None,

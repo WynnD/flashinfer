@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from ..._lib.gating import is_b12x
 from .pcie_allreduce import (
     PCIeAllReduce as AllReduce,
 )
@@ -119,7 +118,7 @@ def is_supported(device=None) -> bool:
     from ._cute_intrinsics import comm_target_capability
 
     cap = comm_target_capability(device)
-    arch_ok = is_b12x(device) or cap in ((8, 0), (8, 6), (8, 9))
+    arch_ok = cap in ((8, 0), (8, 6), (8, 9), (12, 0), (12, 1))
     return arch_ok and torch.cuda.device_count() >= 2
 
 

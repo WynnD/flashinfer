@@ -16,6 +16,8 @@ from cutlass import Int32, Int64, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from ._cute_intrinsics import comm_target_supports_acquire_fence
+
 
 _FLAG_STRIDE = 32
 _MAX_RANKS = 16
@@ -66,17 +68,15 @@ def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
     )
 
 
-from ._cute_intrinsics import comm_target_supports_clusters_and_pdl
-
-
 @dsl_user_op
 def _fence_acquire_sys(*, loc=None, ip=None) -> None:
+    """Emit ``fence.acquire.sys`` on ``major >= 9``, or ``fence.acq_rel.sys`` on ``major < 9``."""
     llvm.inline_asm(
         None,
         [],
         (
             "fence.acquire.sys;"
-            if comm_target_supports_clusters_and_pdl()
+            if comm_target_supports_acquire_fence()
             else "fence.acq_rel.sys;"
         ),
         "~{memory}",

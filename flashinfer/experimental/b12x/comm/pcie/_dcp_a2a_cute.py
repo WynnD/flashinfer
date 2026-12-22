@@ -37,7 +37,7 @@ from ._dcp_cute_common import (
 )
 from ._cute_intrinsics import (
     comm_launch_cluster,
-    comm_target_supports_clusters_and_pdl,
+    comm_target_supports_clusters,
     float_order_key,
     graph_epoch_arrive_serialized,
     redux_max_u32,
@@ -474,10 +474,6 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
         if pairwise and world_size != 4:
             raise ValueError("pairwise payloads require world size four")
         self._pairwise = bool(pairwise)
-        if self._pairwise and not comm_target_supports_clusters_and_pdl():
-            raise ValueError(
-                "pairwise 8-CTA cluster DCP all-to-all requires a cluster-capable GPU (major >= 9)"
-            )
         self._hier_dcp8 = bool(
             hier_dcp8 and self._world_size == 8 and not self._pairwise
         )
@@ -536,6 +532,12 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
         grid_x: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        # Kernel-level guard checks cluster hardware support (major >= 9);
+        # _tuning.pairwise_device enforces the SM120 + sm_count >= 64 tuning gate.
+        if cutlass.const_expr(self._pairwise and not comm_target_supports_clusters()):
+            raise ValueError(
+                "pairwise 8-CTA cluster DCP all-to-all requires a cluster-capable GPU (major >= 9)"
+            )
         self.kernel(
             local_output,
             local_lse,

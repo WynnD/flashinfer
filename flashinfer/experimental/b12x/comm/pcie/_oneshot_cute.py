@@ -38,7 +38,8 @@ from ._cute_intrinsics import (
     add_bf16x2,
     add_rn_f32,
     comm_launch_cluster,
-    comm_target_supports_clusters_and_pdl,
+    comm_target_device_context,
+    comm_target_supports_pdl,
     mul_rn_f32,
     ld_global_u32,
     ld_global_u64,
@@ -361,6 +362,18 @@ class _PackedMath:
         return value
 
 
+def _resolve_oneshot_pdl(
+    transport: str,
+    use_pdl: bool,
+    device: object = None,
+) -> bool:
+    return (
+        bool(use_pdl)
+        and transport in _ONESHOT_PDL_TRANSPORTS
+        and comm_target_supports_pdl(device)
+    )
+
+
 class _OneshotLaunch(_PackedMath):
     def __init__(
         self,
@@ -446,16 +459,7 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
-        self._pdl = (
-            bool(use_pdl)
-            and transport
-            in (
-                "pull",
-                "remote_push_full",
-                "remote_push_rsag",
-            )
-            and comm_target_supports_clusters_and_pdl()
-        )
+        self._pdl = _resolve_oneshot_pdl(transport, use_pdl)
 
     @cute.jit
     def _load_pack(self, input_base: Int64, addend_base: Int64, offset: Int64):
@@ -4065,11 +4069,7 @@ def _oneshot_process_key(
     use_pdl: bool = True,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = (
-        bool(use_pdl)
-        and transport in _ONESHOT_PDL_TRANSPORTS
-        and comm_target_supports_clusters_and_pdl(device_index)
-    )
+    resolved_pdl = _resolve_oneshot_pdl(transport, use_pdl, device_index)
     return (
         str(dtype_name),
         int(world_size),
@@ -4177,70 +4177,69 @@ def _get_oneshot_launcher_cached(
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    use_pdl = bool(use_pdl) and comm_target_supports_clusters_and_pdl(device_index)
-    process_key = _oneshot_process_key(
-        dtype_name,
-        world_size,
-        rank,
-        stage_input,
-        device_slot_selection,
-        slot_bias,
-        transport,
-        threads,
-        device_index,
-        has_addend=has_addend,
-        wait_nanosleep_ns=resolved_nanosleep_ns,
-        use_pdl=use_pdl,
-    )
-    del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
-    launch = _OneshotLaunch(
-        dtype_name,
-        world_size,
-        rank,
-        stage_input,
-        device_slot_selection,
-        slot_bias,
-        transport,
-        threads,
-        has_addend=has_addend,
-        wait_nanosleep_ns=resolved_nanosleep_ns,
-        use_pdl=use_pdl,
-    )
-    cache_key: tuple[object, ...] = (
-        dtype_name,
-        int(world_size),
-        int(rank),
-        bool(stage_input),
-        bool(device_slot_selection),
-        slot_bias,
-        str(transport),
-        int(threads),
-        ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
-        ("has_addend", has_addend),
-        ("nanosleep_ns", resolved_nanosleep_ns),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    raw = b12x_compile(
-        launch,
-        _dummy(cutlass.Uint64, 8),
-        _dummy(cutlass.Uint64, 8),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 13, cache_key),
-    )
+    with comm_target_device_context(device_index):
+        launch = _OneshotLaunch(
+            dtype_name,
+            world_size,
+            rank,
+            stage_input,
+            device_slot_selection,
+            slot_bias,
+            transport,
+            threads,
+            has_addend=has_addend,
+            wait_nanosleep_ns=resolved_nanosleep_ns,
+            use_pdl=use_pdl,
+        )
+        process_key = _oneshot_process_key(
+            dtype_name,
+            world_size,
+            rank,
+            stage_input,
+            device_slot_selection,
+            slot_bias,
+            transport,
+            threads,
+            device_index,
+            has_addend=has_addend,
+            wait_nanosleep_ns=resolved_nanosleep_ns,
+            use_pdl=launch._pdl,
+        )
+        cache_key: tuple[object, ...] = (
+            dtype_name,
+            int(world_size),
+            int(rank),
+            bool(stage_input),
+            bool(device_slot_selection),
+            slot_bias,
+            str(transport),
+            int(threads),
+            ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
+            ("has_addend", has_addend),
+            ("nanosleep_ns", resolved_nanosleep_ns),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        raw = b12x_compile(
+            launch,
+            _dummy(cutlass.Uint64, 8),
+            _dummy(cutlass.Uint64, 8),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 13, cache_key),
+        )
 
     def run(
         peer_table_address: int,
@@ -4344,74 +4343,73 @@ def _get_trimmed_oneshot_launcher_cached(
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    use_pdl = bool(use_pdl) and comm_target_supports_clusters_and_pdl(device_index)
-    process_key = _oneshot_process_key(
-        dtype_name,
-        world_size,
-        rank,
-        stage_input,
-        device_slot_selection,
-        slot_bias,
-        transport,
-        threads,
-        device_index,
-        has_addend=has_addend,
-        wait_nanosleep_ns=resolved_nanosleep_ns,
-        use_pdl=use_pdl,
-    )
-    del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
-    launch = _TrimmedOneshotLaunch(
-        dtype_name,
-        world_size,
-        rank,
-        stage_input,
-        device_slot_selection,
-        slot_bias,
-        transport,
-        threads,
-        has_addend=has_addend,
-        wait_nanosleep_ns=resolved_nanosleep_ns,
-        use_pdl=use_pdl,
-    )
-    cache_key: tuple[object, ...] = (
-        dtype_name,
-        int(world_size),
-        int(rank),
-        bool(stage_input),
-        bool(device_slot_selection),
-        slot_bias,
-        str(transport),
-        int(threads),
-        ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
-        ("has_addend", has_addend),
-        ("nanosleep_ns", resolved_nanosleep_ns),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    raw = b12x_compile(
-        launch,
-        _dummy(cutlass.Uint64, 8),
-        _dummy(cutlass.Uint64, 8),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Int32, 4),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_trimmed", 1, cache_key
-        ),
-    )
+    with comm_target_device_context(device_index):
+        launch = _TrimmedOneshotLaunch(
+            dtype_name,
+            world_size,
+            rank,
+            stage_input,
+            device_slot_selection,
+            slot_bias,
+            transport,
+            threads,
+            has_addend=has_addend,
+            wait_nanosleep_ns=resolved_nanosleep_ns,
+            use_pdl=use_pdl,
+        )
+        process_key = _oneshot_process_key(
+            dtype_name,
+            world_size,
+            rank,
+            stage_input,
+            device_slot_selection,
+            slot_bias,
+            transport,
+            threads,
+            device_index,
+            has_addend=has_addend,
+            wait_nanosleep_ns=resolved_nanosleep_ns,
+            use_pdl=launch._pdl,
+        )
+        cache_key: tuple[object, ...] = (
+            dtype_name,
+            int(world_size),
+            int(rank),
+            bool(stage_input),
+            bool(device_slot_selection),
+            slot_bias,
+            str(transport),
+            int(threads),
+            ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
+            ("has_addend", has_addend),
+            ("nanosleep_ns", resolved_nanosleep_ns),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        raw = b12x_compile(
+            launch,
+            _dummy(cutlass.Uint64, 8),
+            _dummy(cutlass.Uint64, 8),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Int32, 4),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.oneshot_trimmed", 1, cache_key
+            ),
+        )
 
     def run(
         peer_table_address: int,
@@ -4524,11 +4522,7 @@ def get_oneshot_launcher(
     use_pdl: bool = True,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = (
-        bool(use_pdl)
-        and transport in _ONESHOT_PDL_TRANSPORTS
-        and comm_target_supports_clusters_and_pdl(device_index)
-    )
+    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached(
             dtype_name,
@@ -4576,11 +4570,7 @@ def _get_oneshot_launcher_uncached(
     use_pdl: bool = True,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = (
-        bool(use_pdl)
-        and transport in _ONESHOT_PDL_TRANSPORTS
-        and comm_target_supports_clusters_and_pdl(device_index)
-    )
+    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached.__wrapped__(
             dtype_name,
@@ -4774,79 +4764,79 @@ def _get_fused_oneshot_launcher_cached(
         bool(normalize),
         wait_nanosleep_ns=resolved_nanosleep_ns,
     )
-    del device_index
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
-    launch = _FusedOneshotLaunch(
-        dtype_name,
-        world_size,
-        rank,
-        mode,
-        single_cta,
-        register_normalize,
-        device_slot_selection,
-        slot_bias,
-        threads,
-        residual_dtype,
-        weight_dtype,
-        output_dtype,
-        zero_centered,
-        reduction_dtype,
-        bool(input_addend),
-        int(group_size),
-        int(group_id_limit),
-        group_ids_dtype,
-        bool(normalize),
-        wait_nanosleep_ns=resolved_nanosleep_ns,
-    )
-    cache_key = (
-        dtype_name,
-        int(world_size),
-        int(rank),
-        mode,
-        bool(single_cta),
-        bool(register_normalize),
-        bool(device_slot_selection),
-        slot_bias,
-        int(threads),
-        residual_dtype or dtype_name,
-        weight_dtype or dtype_name,
-        output_dtype or dtype_name,
-        bool(zero_centered),
-        reduction_dtype,
-        bool(input_addend),
-        int(group_size),
-        int(group_id_limit),
-        group_ids_dtype,
-        bool(normalize),
-        ("nanosleep_ns", resolved_nanosleep_ns),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    raw = b12x_compile(
-        launch,
-        _dummy(cutlass.Uint64, 8),
-        _dummy(cutlass.Uint64, 8),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 16),
-        1,
-        1,
-        1,
-        1,
-        0,
-        0.0,
-        1,
-        _dummy(cutlass.Uint32, 16),
-        _dummy(cutlass.Uint32, 4),
-        _dummy(cutlass.Uint32, 4),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 14, cache_key
-        ),
-    )
+    with comm_target_device_context(device_index):
+        launch = _FusedOneshotLaunch(
+            dtype_name,
+            world_size,
+            rank,
+            mode,
+            single_cta,
+            register_normalize,
+            device_slot_selection,
+            slot_bias,
+            threads,
+            residual_dtype,
+            weight_dtype,
+            output_dtype,
+            zero_centered,
+            reduction_dtype,
+            bool(input_addend),
+            int(group_size),
+            int(group_id_limit),
+            group_ids_dtype,
+            bool(normalize),
+            wait_nanosleep_ns=resolved_nanosleep_ns,
+        )
+        cache_key = (
+            dtype_name,
+            int(world_size),
+            int(rank),
+            mode,
+            bool(single_cta),
+            bool(register_normalize),
+            bool(device_slot_selection),
+            slot_bias,
+            int(threads),
+            residual_dtype or dtype_name,
+            weight_dtype or dtype_name,
+            output_dtype or dtype_name,
+            bool(zero_centered),
+            reduction_dtype,
+            bool(input_addend),
+            int(group_size),
+            int(group_id_limit),
+            group_ids_dtype,
+            bool(normalize),
+            ("nanosleep_ns", resolved_nanosleep_ns),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        raw = b12x_compile(
+            launch,
+            _dummy(cutlass.Uint64, 8),
+            _dummy(cutlass.Uint64, 8),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 16),
+            1,
+            1,
+            1,
+            1,
+            0,
+            0.0,
+            1,
+            _dummy(cutlass.Uint32, 16),
+            _dummy(cutlass.Uint32, 4),
+            _dummy(cutlass.Uint32, 4),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.oneshot_fused_rmsnorm", 14, cache_key
+            ),
+        )
 
     def run(
         peer_table_address: int,

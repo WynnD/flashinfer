@@ -1408,6 +1408,63 @@ def _configure_offline_compile_target(
     _DEVICE_ARCH_KEYS[device_ordinal] = target
 
 
+def has_offline_compile_target() -> bool:
+    """Return True when this process is pinned to an offline compile target."""
+    return _OFFLINE_COMPILE_DEVICE_ORDINAL is not None
+
+
+def target_compute_capability(
+    device_ordinal: int | None = None,
+) -> tuple[int, int] | None:
+    """Return the active compile target's ``(major, minor)`` capability, or ``None``.
+
+    Checks pinned offline compile targets first—recovering through the offline
+    worker's patched CUDA probe when ``clear_compile_cache()`` has emptied
+    ``_DEVICE_ARCH_KEYS``—then falls back to live CUDA capability probing.
+    """
+    if _OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
+        offline_ord = int(_OFFLINE_COMPILE_DEVICE_ORDINAL)
+        target_ord = offline_ord if device_ordinal is None else int(device_ordinal)
+        arch_key = _DEVICE_ARCH_KEYS.get(target_ord)
+        if arch_key is None and target_ord != offline_ord:
+            arch_key = _DEVICE_ARCH_KEYS.get(offline_ord)
+        if arch_key is not None and len(arch_key) >= 2:
+            cap = arch_key[1]
+            if (
+                isinstance(cap, (tuple, list))
+                and len(cap) == 2
+                and all(type(v) is int and v >= 0 for v in cap)
+            ):
+                return (int(cap[0]), int(cap[1]))
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return None
+            try:
+                cap = torch.cuda.get_device_capability(target_ord)
+            except (AssertionError, RuntimeError, TypeError, ValueError):
+                cap = torch.cuda.get_device_capability(offline_ord)
+            return (int(cap[0]), int(cap[1]))
+        except (AssertionError, RuntimeError, TypeError, ValueError):
+            return None
+
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        target = (
+            torch.cuda.current_device()
+            if device_ordinal is None
+            else int(device_ordinal)
+        )
+        cap = torch.cuda.get_device_capability(target)
+        return (int(cap[0]), int(cap[1]))
+    except (AssertionError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 def _physical_sm_count_for_ordinal(
     device_ordinal: int,
     dev_mod: Any,
