@@ -25,6 +25,23 @@ def get_compute_capability(device=None) -> tuple[int, int] | None:
     return torch.cuda.get_device_capability(dev)
 
 
+_SM8X_SUPPORTED_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
+
+
+def is_sm8x_arch(capability: tuple[int, int] | None) -> bool:
+    """True when ``capability`` is a supported SM8x (SM80/SM86/SM89) compute capability."""
+    return (
+        isinstance(capability, tuple)
+        and len(capability) == 2
+        and capability in _SM8X_SUPPORTED_CAPABILITIES
+    )
+
+
+def is_sm8x(device=None) -> bool:
+    """True when the target device is Ampere/Ada (SM80/SM86/SM89)."""
+    return is_sm8x_arch(get_compute_capability(device))
+
+
 def is_b12x(device=None) -> bool:
     """True when the target device is consumer Blackwell (SM120/SM121)."""
     cap = get_compute_capability(device)
@@ -86,9 +103,14 @@ def _requirement_met(requirement: str) -> bool:
     raise ValueError(f"unknown op requirement {requirement!r}")
 
 
-def default_is_supported(device=None, *, requires: tuple[str, ...] = ()) -> bool:
+def default_is_supported(
+    device=None,
+    *,
+    requires: tuple[str, ...] = (),
+    allow_sm8x: bool = False,
+) -> bool:
     """The standard ``is_supported`` used by ops without extra constraints."""
-    if not is_b12x(device):
+    if not (is_b12x(device) or (allow_sm8x and is_sm8x(device))):
         return False
     if not has_cutlass_dsl():
         return False
@@ -98,6 +120,8 @@ def default_is_supported(device=None, *, requires: tuple[str, ...] = ()) -> bool
 __all__ = [
     "MIN_CUTLASS_DSL",
     "get_compute_capability",
+    "is_sm8x",
+    "is_sm8x_arch",
     "is_b12x",
     "cutlass_dsl_version",
     "has_cutlass_dsl",

@@ -25,6 +25,10 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from .._shared.delta_prefill._cute_kernels import (
     _RecurrenceKernel,
+    _cp_async_16_zfill,
+    _cp_async_commit_group,
+    _cp_async_wait_all,
+    _delta_prefill_supports_tma_and_stmatrix,
     _fake_pointer,
     _numeric_type,
     _pointer,
@@ -239,6 +243,7 @@ class _BoundaryKernel(_RecurrenceKernel):
         max_segments: int,
         v_split: int,
         null_state_index: int | None,
+        use_tma_and_stmatrix: bool | None = None,
     ) -> None:
         super().__init__(
             heads=heads,
@@ -251,6 +256,7 @@ class _BoundaryKernel(_RecurrenceKernel):
             checkpoint_export=False,
             null_state_index=null_state_index,
             index_type=Int32,
+            use_tma_and_stmatrix=use_tma_and_stmatrix,
         )
         self.max_segments = max_segments
 
@@ -350,9 +356,10 @@ class _BoundaryKernel(_RecurrenceKernel):
                     element_type=Int32,
                     layout=cute.make_layout((self.mma_warps,), stride=(1,)),
                 )
-                if thread == Int32(0):
-                    cute.arch.mbarrier_init(barrier.iterator, Int32(1))
-                cute.arch.mbarrier_init_fence()
+                if cutlass.const_expr(self.use_tma_and_stmatrix):
+                    if thread == Int32(0):
+                        cute.arch.mbarrier_init(barrier.iterator, Int32(1))
+                    cute.arch.mbarrier_init_fence()
                 cute.arch.sync_threads()
                 phase = Int32(0)
                 acc = cute.make_rmem_tensor((16, 4), Float32)
@@ -431,37 +438,65 @@ class _BoundaryKernel(_RecurrenceKernel):
                                 ]
                                 & Int32(1)
                             ) != Int32(0)
-                            if thread == Int32(0):
-                                packed_base = (
-                                    segment.to(Int64) * pool_stride + head_base
-                                )
-                                local_base = (
-                                    Int64(2 + self.max_segments) + segment.to(Int64)
-                                ) * pool_stride + head_base
-                                state_base = local_base + split.to(Int64) * Int64(
-                                    self.v_split * 128
-                                )
-                                bar_addr = shared_ptr_to_u32(barrier.iterator)
-                                copy_bytes = Int32(self.v_split * 128 * 4)
-                                if not transfer_zero:
-                                    copy_bytes += Int32(128 * 128 * 2)
-                                cute.arch.mbarrier_arrive_and_expect_tx(
-                                    barrier.iterator, copy_bytes
-                                )
-                                cute.arch.fence_proxy("async.global")
-                                if not transfer_zero:
+                            packed_base = segment.to(Int64) * pool_stride + head_base
+                            local_base = (
+                                Int64(2 + self.max_segments) + segment.to(Int64)
+                            ) * pool_stride + head_base
+                            state_base = local_base + split.to(Int64) * Int64(
+                                self.v_split * 128
+                            )
+                            if cutlass.const_expr(self.use_tma_and_stmatrix):
+                                if thread == Int32(0):
+                                    bar_addr = shared_ptr_to_u32(barrier.iterator)
+                                    copy_bytes = Int32(self.v_split * 128 * 4)
+                                    if not transfer_zero:
+                                        copy_bytes += Int32(128 * 128 * 2)
+                                    cute.arch.mbarrier_arrive_and_expect_tx(
+                                        barrier.iterator, copy_bytes
+                                    )
+                                    cute.arch.fence_proxy("async.global")
+                                    if not transfer_zero:
+                                        cp_async_bulk_g2s_mbar(
+                                            smem_addr,
+                                            _pointer_address(packed, packed_base),
+                                            Int32(128 * 128 * 2),
+                                            bar_addr,
+                                        )
                                     cp_async_bulk_g2s_mbar(
-                                        smem_addr,
-                                        _pointer_address(packed, packed_base),
-                                        Int32(128 * 128 * 2),
+                                        local_addr,
+                                        _pointer_address(pool, state_base),
+                                        Int32(self.v_split * 128 * 4),
                                         bar_addr,
                                     )
-                                cp_async_bulk_g2s_mbar(
-                                    local_addr,
-                                    _pointer_address(pool, state_base),
-                                    Int32(self.v_split * 128 * 4),
-                                    bar_addr,
-                                )
+                            else:
+                                if not transfer_zero:
+                                    packed_chunks = (128 * 128 * 2) // 16
+                                    packed_ptr = _pointer_address(packed, packed_base)
+                                    for item in cutlass.range_constexpr(
+                                        (packed_chunks + self.mma_threads - 1)
+                                        // self.mma_threads
+                                    ):
+                                        ci = thread + Int32(item * self.mma_threads)
+                                        if ci < Int32(packed_chunks):
+                                            _cp_async_16_zfill(
+                                                smem_addr + ci * Int32(16),
+                                                packed_ptr + (ci * Int32(16)).to(Int64),
+                                                Int32(16),
+                                            )
+                                local_chunks = (self.v_split * 128 * 4) // 16
+                                local_ptr = _pointer_address(pool, state_base)
+                                for item in cutlass.range_constexpr(
+                                    (local_chunks + self.mma_threads - 1)
+                                    // self.mma_threads
+                                ):
+                                    ci = thread + Int32(item * self.mma_threads)
+                                    if ci < Int32(local_chunks):
+                                        _cp_async_16_zfill(
+                                            local_addr + ci * Int32(16),
+                                            local_ptr + (ci * Int32(16)).to(Int64),
+                                            Int32(16),
+                                        )
+                                _cp_async_commit_group()
                         output_slot = Int64(2 + 2 * self.max_segments) + segment.to(
                             Int64
                         )
@@ -493,8 +528,12 @@ class _BoundaryKernel(_RecurrenceKernel):
                                 Int64(2) + segment.to(Int64)
                             ) * pool_stride + head_base
                             center = Float32(pool[transfer_base])
-                            cute.arch.mbarrier_wait(barrier.iterator, phase=phase)
-                            phase = phase ^ Int32(1)
+                            if cutlass.const_expr(self.use_tma_and_stmatrix):
+                                cute.arch.mbarrier_wait(barrier.iterator, phase=phase)
+                                phase = phase ^ Int32(1)
+                            else:
+                                _cp_async_wait_all()
+                                cute.arch.sync_threads()
                             for nb in cutlass.range_constexpr(16):
                                 col = Int32(nb * 8) + tid * Int32(2)
                                 base0 = (row0 - split * Int32(self.v_split)) * Int32(
@@ -573,7 +612,8 @@ class _BoundaryKernel(_RecurrenceKernel):
                                             b2,
                                             b3,
                                         )
-                            cute.arch.fence_view_async_shared()
+                            if cutlass.const_expr(self.use_tma_and_stmatrix):
+                                cute.arch.fence_view_async_shared()
                             cute.arch.sync_threads()
 
 
@@ -742,7 +782,10 @@ def compile_auxiliary(binding) -> Auxiliary:
         binding.initial_state_indices.dtype,
         parallel._state.reuse_outputs,
     )
-    key = (binding.output.device.index, *compile_key)
+    use_tma_and_stmatrix = _delta_prefill_supports_tma_and_stmatrix(
+        binding.output.device.index
+    )
+    key = (binding.output.device.index, use_tma_and_stmatrix, *compile_key)
     if key in _CACHE:
         return _CACHE[key]
     geometry = dict(
@@ -761,6 +804,7 @@ def compile_auxiliary(binding) -> Auxiliary:
             **geometry,
             v_split=binding._state.v_split,
             null_state_index=caps.null_state_index,
+            use_tma_and_stmatrix=use_tma_and_stmatrix,
         ),
         _CommitKernel(
             **geometry,

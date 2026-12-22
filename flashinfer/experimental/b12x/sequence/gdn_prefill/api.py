@@ -13,8 +13,8 @@ from ._tuning import GdnPrefillConfig, GdnPrefillQuery
 
 
 def is_supported(device=None) -> bool:
-    """True when the CuTe DSL kernels can run on ``device``."""
-    return default_is_supported(device)
+    """True on SM80/SM86/SM89 (Ampere/Ada) and SM120/SM121 (Blackwell) with CuTe DSL."""
+    return default_is_supported(device, allow_sm8x=True)
 
 
 def clear_caches() -> None:

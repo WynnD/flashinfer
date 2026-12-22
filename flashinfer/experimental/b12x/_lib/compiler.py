@@ -1511,6 +1511,26 @@ def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | 
     return key
 
 
+def current_compile_arch_key(
+    device_ordinal: int | None = None,
+) -> tuple[object, ...] | None:
+    """Return the compile target arch key for ``device_ordinal`` or the active target.
+
+    When offline compilation is active, lookups stay strictly inside the
+    configured offline target table rather than probing live CUDA devices.
+    """
+    if _OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
+        if device_ordinal is not None:
+            key = _DEVICE_ARCH_KEYS.get(int(device_ordinal))
+            if key is not None:
+                return key
+        return _DEVICE_ARCH_KEYS.get(int(_OFFLINE_COMPILE_DEVICE_ORDINAL))
+    ordinal = (
+        _current_device_ordinal() if device_ordinal is None else int(device_ordinal)
+    )
+    return _device_arch_key(ordinal)
+
+
 @lru_cache(maxsize=1)
 def _runtime_toolchain_key() -> tuple[object, ...]:
     from .runtime_patches import cutlass_runtime_patch_status

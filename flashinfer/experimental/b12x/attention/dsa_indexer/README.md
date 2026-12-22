@@ -148,9 +148,12 @@ are in `tests/experimental/b12x/attention/test_fused_mxfp4.py` and
 Planar-FP8 shared-page-table DSA prefill (`cache_format="fp8"`, `page_size=64`,
 `head_dim=128`, `score_mode="dsa"`, `1 <= num_q_heads <= 14`, `0 < topk <= 2048`)
 provides a fused multi-query route (`route="prefill_fused"`) in
-`fp8_prefill_fused.py`. It scores 16 queries per CTA directly against paged
-planar-FP8 keys in shared memory and trims candidates in bounded per-CTA carry
-scratch without materializing dense `[M, chunk_k]` FP32 logits.
+`fp8_prefill_fused.py`. It scores 16, 32, or 48 queries per CTA directly
+against paged planar-FP8 keys in shared memory (reusing K matrix fragments
+across all query heads and query subtiles) and trims candidates in bounded
+per-CTA carry scratch using exact 512-thread 10+10+6+6 in-SMEM radix selection
+inside the quiescent K stage without materializing dense `[M, chunk_k]` FP32
+logits.
 
 Requirements and opt-in policy:
 
@@ -159,11 +162,16 @@ Requirements and opt-in policy:
 - Prepared `prefill_fused` plans specialize `output_scores` presence and
   `query_weights` dtype (`float32` or `bfloat16`) and require contiguous
   `query_weights` and unit inner stride on `page_table` at bind/replay time.
-- Default `route="auto"` retains `packed_contiguous` so fixed-capacity serving
-  plans do not regress on short live contexts or small live query batches.
-  Callers opt in via explicit `route="prefill_fused"`, or set
-  `B12X_FUSED_FP8_PREFILL=1` to opt `route="auto"` in on SM121 4-head plans with
-  `max_q_rows >= 512`, `max_page_table_width * 64 >= 32768`, and 16-byte-aligned
-  cache stride and operand pointers.
+- With `--autotune-effort off` (the untuned default), `route="auto"` retains
+  `packed_contiguous` so fixed-capacity serving plans do not regress on short
+  live contexts or small live query batches unless `B12X_FUSED_FP8_PREFILL=1`
+  opts in on SM121 4-head plans with `max_q_rows >= 512`,
+  `max_page_table_width * 64 >= 32768`, and 16-byte-aligned cache stride and
+  operand pointers. With `--autotune-effort default` or `audit`, preparation
+  races `packed_contiguous` against `prefill_fused` on supported SM120/SM121
+  plans via `DsaIndexerConfig.fp8_route` without requiring an environment
+  variable (and decode plans similarly race `paged_fused` across
+  `fp8_ctas_per_group` rungs against `paged_tiled`). Callers can also select
+  `route="prefill_fused"` explicitly.
 - `benchmarks/experimental/b12x/benchmark_paged_indexer.py --mode supertile-topk --route prefill-fused`
   benchmarks the route directly.
