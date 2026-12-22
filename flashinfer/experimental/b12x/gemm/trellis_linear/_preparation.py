@@ -78,17 +78,58 @@ def query_from_weight(
     )
 
 
+def _uses_builtin_hadamard(hadamard_128) -> bool:
+    """Return True when the cutedsl path will invoke ``b12x._lib.hadamard.had_r_128``."""
+    if hadamard_128 is None:
+        try:
+            import exllamav3_ext
+        except ImportError:
+            return True
+        return not callable(getattr(exllamav3_ext, "had_r_128", None))
+    resolved = (
+        hadamard_128
+        if callable(hadamard_128)
+        else getattr(hadamard_128, "had_r_128", None)
+    )
+    return (
+        callable(resolved)
+        and getattr(resolved, "__module__", None) == "b12x._lib.hadamard"
+        and getattr(resolved, "__name__", None) == "had_r_128"
+    )
+
+
 @program_cache(scope="preparation")
-def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
+def _compile_trellis(
+    query_payload,
+    config_payload,
+    ordinal,
+    sm_count,
+    include_builtin_hadamard: bool = False,
+):
     """Resolve exactly the native dense GEMM program selected by the session."""
     from b12x.moe._shared.kernels.w4a16.kernel.gemm_launch import compile_w4a16_gemm
 
     query = TrellisQuery(**dict(query_payload))
     config = TrellisConfig.from_config(FrozenMapping(config_payload))
+    if config.backend == "small_m_gemv":
+        from ._small_m_gemv import compile_small_m_gemv
+
+        return {
+            "small_m_gemv": compile_small_m_gemv(
+                query.max_rows,
+                query.in_features,
+                query.out_features,
+                query.bits,
+                query.input_dtype,
+                query.output_dtype,
+                sm_count,
+                ordinal,
+            )
+        }
     element_dtype = "fp16" if query.compute_dtype == "float16" else "bf16"
     route_blocks = (query.max_rows + config.block_rows - 1) // config.block_rows
     with torch.cuda.device(ordinal):
-        return {
+        programs = {
             "gemm": compile_w4a16_gemm(
                 size_m=query.max_rows,
                 size_n=query.out_features,
@@ -109,11 +150,47 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
                 trellis_pair_kind=query.pair_kind,
                 trellis_rate_axis=query.rate_axis,
                 dense_route_fast_path=True,
-            )
+            ),
         }
+        if include_builtin_hadamard:
+            from b12x._lib.hadamard import _compile_hadamard_128
+
+            had_pre_in = (
+                "float16"
+                if (query.input_dtype == "float16" or query.input_f16_provided)
+                else "bfloat16"
+            )
+            had_post_out = (
+                "float16"
+                if (query.output_dtype == "float16" or query.output_f16_provided)
+                else "bfloat16"
+            )
+            programs["had_pre"] = _compile_hadamard_128(
+                had_pre_in, "float16", "float16", True, False, ordinal
+            )
+            if had_pre_in == "bfloat16":
+                # Misaligned BF16 inputs stage into float16 input_f16 at runtime;
+                # prefetch the float16 specialization so frozen/hot execution never misses.
+                programs["had_pre_f16_fallback"] = _compile_hadamard_128(
+                    "float16", "float16", "float16", True, False, ordinal
+                )
+            programs["had_post"] = _compile_hadamard_128(
+                "float16", had_post_out, "float16", False, True, ordinal
+            )
+        return programs
 
 
 def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -> int:
+    if config.backend == "small_m_gemv":
+        from ._small_m_gemv import small_m_gemv_scratch_elements
+
+        return small_m_gemv_scratch_elements(
+            m_rows=query.max_rows,
+            size_k=query.in_features,
+            size_n=query.out_features,
+            bits=query.bits,
+            sm_count=sm_count,
+        )
     from b12x.moe._shared.kernels.w4a16.host import packed_gemm_scratch_elements
 
     route_slots = (
@@ -164,10 +241,16 @@ class _TrellisExecutionState:
     hadamard_128: object
     grid_cap: int
     c_tmp_owner: tuple[object, ...] | None
+    small_m_kernel: object | None = None
+    small_m_partials: torch.Tensor | None = None
+    small_m_counters: torch.Tensor | None = None
+    hadamard_programs: tuple[object, ...] = ()
 
     @property
     def __b12x_dependencies__(self):
-        return (self.launch.kernel,)
+        if self.small_m_kernel is not None:
+            return (self.small_m_kernel,)
+        return (self.launch.kernel, *self.hadamard_programs)
 
     def run(
         self,
@@ -207,6 +290,17 @@ class _TrellisExecutionState:
                 raise ValueError(
                     f"Trellis {name} workspace form differs from preparation"
                 )
+        if self.small_m_kernel is not None:
+            from ._small_m_gemv import run_small_m_gemv
+
+            return run_small_m_gemv(
+                x,
+                self.weight,
+                compiled=self.small_m_kernel,
+                partials=self.small_m_partials,
+                counters=self.small_m_counters,
+                output=output,
+            )
         return run_trellis256_dense(
             x,
             self.weight,
@@ -277,6 +371,9 @@ def plan(
         raise ValueError("Trellis declaration metadata differs from prepared weight")
 
     def compile_jobs(config, device):
+        include_builtin_hadamard = (
+            config.backend != "small_m_gemv" and _uses_builtin_hadamard(hadamard_128)
+        )
         return (
             CompileJob.create(
                 "b12x.gemm.trellis_linear._preparation:_compile_trellis",
@@ -284,6 +381,7 @@ def plan(
                 TUNING.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
                 device.identity.sm_count,
+                include_builtin_hadamard,
             ),
         )
 
@@ -291,9 +389,10 @@ def plan(
         elements = _c_tmp_elements(query, config, device.identity.sm_count)
         specs = []
         persistent = []
+        resolved_device = torch.device("cuda", device.ordinal)
         if c_tmp is not None:
             if (
-                c_tmp.device != torch.device("cuda", device.ordinal)
+                c_tmp.device != resolved_device
                 or c_tmp.dtype != torch.float32
                 or not c_tmp.is_contiguous()
                 or int(c_tmp.data_ptr()) % 16
@@ -316,6 +415,34 @@ def plan(
                 else 0
             )
             persistent.append(PersistentMemory(owner, elements * 4, resident_nbytes))
+        if config.backend == "small_m_gemv":
+            from b12x._lib.device_constants import lookup_device_constant
+            from ._small_m_gemv import (
+                _SMALL_M_COUNTERS_CONSTANT,
+                small_m_counters_bucket,
+            )
+
+            bucket = small_m_counters_bucket(query.out_features // 128)
+            resident = lookup_device_constant(
+                _SMALL_M_COUNTERS_CONSTANT, resolved_device, key=(bucket,)
+            )
+            resident_nbytes = (
+                resident.numel() * resident.element_size()
+                if isinstance(resident, torch.Tensor)
+                else 0
+            )
+            persistent.append(
+                PersistentMemory(
+                    (
+                        _SMALL_M_COUNTERS_CONSTANT,
+                        resolved_device.type,
+                        resolved_device.index,
+                        bucket,
+                    ),
+                    bucket * 4,
+                    resident_nbytes,
+                )
+            )
         lut_memory = _lut_memory(query, device)
         if lut_memory is not None:
             persistent.append(lut_memory)
@@ -333,7 +460,7 @@ def plan(
                     scratch_buffer_spec(
                         f"trellis_linear.{name}",
                         nbytes=nbytes,
-                        device=torch.device("cuda", device.ordinal),
+                        device=resolved_device,
                     )
                 )
         return MemoryRequirements(tuple(specs), tuple(persistent))
@@ -348,11 +475,15 @@ def plan(
         )
 
         config = selection.config
+        include_builtin_hadamard = (
+            config.backend != "small_m_gemv" and _uses_builtin_hadamard(hadamard_128)
+        )
         programs = _compile_trellis(
             TUNING.encode_query(replace(query, autotune_effort="default")),
             TUNING.encode_config(config),
             device.ordinal,
             device.identity.sm_count,
+            include_builtin_hadamard,
         )
         load_programs(programs)
         elements = _c_tmp_elements(query, config, device.identity.sm_count)
@@ -372,6 +503,23 @@ def plan(
                 _INTERNAL_C_TMPS[c_tmp_owner] = scratch
         else:
             scratch = c_tmp
+        if config.backend == "small_m_gemv":
+            from ._small_m_gemv import get_small_m_counters
+
+            counters = get_small_m_counters(resolved_device, query.out_features // 128)
+            return _TrellisExecutionState(
+                query=query,
+                weight=weight,
+                device=resolved_device,
+                launch=None,
+                execution_lut=None,
+                hadamard_128=None,
+                grid_cap=0,
+                c_tmp_owner=c_tmp_owner,
+                small_m_kernel=programs["small_m_gemv"],
+                small_m_partials=scratch,
+                small_m_counters=counters,
+            )
         launch = _W4A16GemmLaunch(kernel=programs["gemm"], c_tmp=scratch)
         from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
 
@@ -379,6 +527,11 @@ def plan(
             None
             if not codebook_requires_lut(query.codebook)
             else _trellis256_execution_lut(resolved_device, query.codebook)
+        )
+        hadamard_programs = tuple(
+            programs[k]
+            for k in ("had_pre", "had_pre_f16_fallback", "had_post")
+            if k in programs
         )
         return _TrellisExecutionState(
             query=query,
@@ -389,6 +542,7 @@ def plan(
             hadamard_128=_resolve_exl3_hadamard_128(hadamard_128),
             grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
             c_tmp_owner=c_tmp_owner,
+            hadamard_programs=hadamard_programs,
         )
 
     return Plan(

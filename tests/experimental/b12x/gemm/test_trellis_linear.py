@@ -1053,3 +1053,120 @@ def test_sm121_p24_n_prefill_default_matches_legacy_and_graph_replay() -> None:
             torch.testing.assert_close(captured, legacy_second, rtol=1e-2, atol=1e-2)
         finally:
             graph.reset()
+
+
+def _sm8x_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability() in ((8, 0), (8, 6), (8, 9))
+
+
+@pytest.mark.skipif(not _sm8x_available(), reason="requires an SM80/SM86/SM89 GPU")
+@pytest.mark.parametrize("bits", (1.5, 2, 2.5, 3, 3.5, 4, 5, 6))
+@pytest.mark.parametrize("m", (1, 4, 8))
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_small_m_gemv_sm8x_matches_cutedsl_and_replays_cuda_graph(
+    bits: int | float,
+    m: int,
+    dtype: torch.dtype,
+) -> None:
+    """Verify SM8x fused small_m_gemv matches cutedsl MUL1 + H128 and replays cleanly."""
+    from b12x._lib.hadamard import had_r_128
+    from b12x.gemm.trellis_linear._tuning import TrellisConfig
+
+    torch.manual_seed(0x5A11 + int(round(bits * 10)) * 31 + m)
+    device = torch.device("cuda", torch.cuda.current_device())
+    in_features, out_features = 512, 512
+    tile_i16 = int(round(16 * bits))
+    trellis = torch.randint(
+        -32768,
+        32767,
+        (in_features // 16, out_features // 16, tile_i16),
+        dtype=torch.int16,
+        device=device,
+    )
+    suh = torch.randn((in_features,), dtype=torch.float16, device=device) * 0.5 + 1.0
+    svh = torch.randn((out_features,), dtype=torch.float16, device=device) * 0.5 + 1.0
+    weight = trellis_linear.prepare_weight(
+        trellis,
+        suh,
+        svh,
+        mul1=torch.tensor(0x83DCD12D, dtype=torch.int64, device=device).to(torch.int32),
+        codebook="mul1",
+        params_dtype=torch.float16,
+    )
+    x = (torch.randn((m, in_features), device=device) * 1.0e-2).to(dtype)
+    output = torch.empty((m, out_features), dtype=dtype, device=device)
+    c_tmp = torch.empty((1 << 20,), dtype=torch.float32, device=device)
+
+    # Fused small_m_gemv default path (transform_mode="extension", no intermediate buffers).
+    q_fused = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=dtype,
+        output_mode="provided",
+        c_tmp_mode="provided",
+    )
+    p_fused = trellis_linear.plan(q_fused, weight=weight, c_tmp=c_tmp)
+    req_fused = p_fused.request(
+        name="small_m_gemv",
+        prepare_call=lambda st: PreparedCall(run=lambda: st.run(x, output=output)),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((req_fused,))
+        assert p_fused.selection.config.backend == "small_m_gemv"
+        output.fill_(float("nan"))
+        eager = trellis_linear.run(x, plan=p_fused, output=output).clone()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with sess.capture(), torch.cuda.graph(graph):
+                captured = trellis_linear.run(x, plan=p_fused, output=output)
+            output.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.isfinite(captured).all()
+            assert torch.equal(captured, eager)
+        finally:
+            graph.reset()
+
+    # Reference via cutedsl + builtin had_r_128.
+    ref_out = torch.empty((m, out_features), dtype=dtype, device=device)
+    gemm_out = torch.empty((m, out_features), dtype=torch.float16, device=device)
+    rot_f16 = torch.empty((m, in_features), dtype=torch.float16, device=device)
+    q_ref = trellis_linear.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=dtype,
+        output_mode="provided",
+        c_tmp_mode="provided",
+        hadamard_128=had_r_128,
+        gemm_output_provided=True,
+        rotated_f16_provided=True,
+    )
+    p_ref = trellis_linear.plan(
+        q_ref,
+        weight=weight,
+        c_tmp=c_tmp,
+        hadamard_128=had_r_128,
+        override=TrellisConfig(backend="cutedsl", block_rows=16, tile_k=64, tile_n=128),
+    )
+    req_ref = p_ref.request(
+        name="cutedsl_ref",
+        prepare_call=lambda st: PreparedCall(
+            run=lambda: st.run(
+                x, output=ref_out, gemm_output=gemm_out, rotated_f16=rot_f16
+            )
+        ),
+    )
+    with PreparationSession(device=device, autotune=False, compile_workers=2) as sess:
+        sess.prepare((req_ref,))
+        ref = trellis_linear.run(
+            x, plan=p_ref, output=ref_out, gemm_output=gemm_out, rotated_f16=rot_f16
+        ).clone()
+        torch.cuda.synchronize(device)
+
+    cos = torch.nn.functional.cosine_similarity(
+        eager.float().flatten(), ref.float().flatten(), dim=0
+    )
+    assert float(cos) >= 0.9995, f"small_m_gemv K{bits} M={m} {dtype} cos={cos}"

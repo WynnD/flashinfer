@@ -237,15 +237,24 @@ def _trellis256_dense_launch_geometry(
 
 
 def _resolve_exl3_hadamard_128(hadamard_128):
+    """Resolve the EXL3 128-point Hadamard transform callable.
+
+    When ``hadamard_128`` is ``None``, prefers ``exllamav3_ext.had_r_128`` so
+    environments with the ExLlamaV3 extension installed retain identical
+    behavior, and falls back to the built-in CuTe-DSL ``b12x._lib.hadamard.had_r_128``
+    when ``exllamav3_ext`` is unavailable.
+    """
     if hadamard_128 is None:
         try:
             import exllamav3_ext
-        except ImportError as exc:
-            raise RuntimeError(
-                "run_trellis256_dense requires exllamav3_ext.had_r_128 for the "
-                "EXL3 input/output rotations"
-            ) from exc
-        hadamard_128 = exllamav3_ext.had_r_128
+
+            hadamard_128 = getattr(exllamav3_ext, "had_r_128", None)
+        except ImportError:
+            hadamard_128 = None
+        if not callable(hadamard_128):
+            from b12x._lib.hadamard import had_r_128
+
+            hadamard_128 = had_r_128
     elif not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)
     if not callable(hadamard_128):
@@ -369,7 +378,11 @@ def _run_trellis256_dense_current_device(
         dtype=compute_dtype,
         device=x.device,
     )
-    if x.dtype == torch.float16:
+    mixed_had = bool(getattr(hadamard_128, "_supports_mixed_dtype", False))
+    # Only bypass input_f16 staging when no caller staging buffer was provided and
+    # x satisfies the 8-byte alignment required by vectorized 64-bit loads.
+    use_mixed_in = mixed_had and input_f16 is None and int(x.data_ptr()) % 8 == 0
+    if x.dtype == torch.float16 or use_mixed_in:
         x_f16 = x
     else:
         input_f16 = _trellis_dense_buffer(
@@ -500,7 +513,8 @@ def _run_trellis256_dense_current_device(
         )
         gemm_output_f16.copy_(gemm_output)
         gemm_f16 = gemm_output_f16
-    if output.dtype == torch.float16:
+    use_mixed_out = mixed_had and output_f16 is None
+    if output.dtype == torch.float16 or use_mixed_out:
         hadamard_128(gemm_f16, output, None, prepared_dense.svh, 1.0)
     else:
         output_f16 = _trellis_dense_buffer(

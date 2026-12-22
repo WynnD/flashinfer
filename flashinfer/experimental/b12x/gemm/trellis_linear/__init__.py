@@ -1,12 +1,13 @@
-"""Trellis-coded dense linear for SM12x.
+"""Trellis-coded dense linear for SM12x and Ampere/Ada small-M MUL1 decode.
 
 The operation consumes the checkpoint-native ``trellis_t256`` payload
-(``mcg`` or ``lut_e4m3`` codebooks) and
-its two Hadamard sign vectors.  Preparation validates and records zero-copy
-views; execution performs input rotation, a W4A16 or direct E4M3-W4A8 GEMM,
-and output rotation.
-Callers that need CUDA-graph capture must provide stable ``output``,
-``gemm_output``, and ``c_tmp`` tensors to :func:`run`.
+(``mcg``, ``mul1``, or ``lut_e4m3`` codebooks) and its two Hadamard sign
+vectors. Preparation validates and records zero-copy views; execution performs
+input rotation, a W4A16 or direct E4M3-W4A8 GEMM, and output rotation (or a
+single fused ``small_m_gemv`` launch for eligible ``M <= 8`` MUL1 queries on
+SM80/SM86/SM89). Callers that need CUDA-graph capture must provide stable
+``output``, ``c_tmp``, and (on the ``cutedsl`` backend) ``gemm_output`` /
+rotation scratch tensors to :func:`run`.
 """
 
 from __future__ import annotations
