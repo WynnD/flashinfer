@@ -243,6 +243,7 @@ class _BoundaryKernel(_RecurrenceKernel):
         max_segments: int,
         v_split: int,
         null_state_index: int | None,
+        use_tma_and_stmatrix: bool | None = None,
     ) -> None:
         super().__init__(
             heads=heads,
@@ -255,6 +256,7 @@ class _BoundaryKernel(_RecurrenceKernel):
             checkpoint_export=False,
             null_state_index=null_state_index,
             index_type=Int32,
+            use_tma_and_stmatrix=use_tma_and_stmatrix,
         )
         self.max_segments = max_segments
 
@@ -354,7 +356,7 @@ class _BoundaryKernel(_RecurrenceKernel):
                     element_type=Int32,
                     layout=cute.make_layout((self.mma_warps,), stride=(1,)),
                 )
-                if cutlass.const_expr(_delta_prefill_supports_tma_and_stmatrix()):
+                if cutlass.const_expr(self.use_tma_and_stmatrix):
                     if thread == Int32(0):
                         cute.arch.mbarrier_init(barrier.iterator, Int32(1))
                     cute.arch.mbarrier_init_fence()
@@ -443,9 +445,7 @@ class _BoundaryKernel(_RecurrenceKernel):
                             state_base = local_base + split.to(Int64) * Int64(
                                 self.v_split * 128
                             )
-                            if cutlass.const_expr(
-                                _delta_prefill_supports_tma_and_stmatrix()
-                            ):
+                            if cutlass.const_expr(self.use_tma_and_stmatrix):
                                 if thread == Int32(0):
                                     bar_addr = shared_ptr_to_u32(barrier.iterator)
                                     copy_bytes = Int32(self.v_split * 128 * 4)
@@ -528,9 +528,7 @@ class _BoundaryKernel(_RecurrenceKernel):
                                 Int64(2) + segment.to(Int64)
                             ) * pool_stride + head_base
                             center = Float32(pool[transfer_base])
-                            if cutlass.const_expr(
-                                _delta_prefill_supports_tma_and_stmatrix()
-                            ):
+                            if cutlass.const_expr(self.use_tma_and_stmatrix):
                                 cute.arch.mbarrier_wait(barrier.iterator, phase=phase)
                                 phase = phase ^ Int32(1)
                             else:
@@ -614,9 +612,7 @@ class _BoundaryKernel(_RecurrenceKernel):
                                             b2,
                                             b3,
                                         )
-                            if cutlass.const_expr(
-                                _delta_prefill_supports_tma_and_stmatrix()
-                            ):
+                            if cutlass.const_expr(self.use_tma_and_stmatrix):
                                 cute.arch.fence_view_async_shared()
                             cute.arch.sync_threads()
 
@@ -786,7 +782,10 @@ def compile_auxiliary(binding) -> Auxiliary:
         binding.initial_state_indices.dtype,
         parallel._state.reuse_outputs,
     )
-    key = (binding.output.device.index, *compile_key)
+    use_tma_and_stmatrix = _delta_prefill_supports_tma_and_stmatrix(
+        binding.output.device.index
+    )
+    key = (binding.output.device.index, use_tma_and_stmatrix, *compile_key)
     if key in _CACHE:
         return _CACHE[key]
     geometry = dict(
@@ -805,6 +804,7 @@ def compile_auxiliary(binding) -> Auxiliary:
             **geometry,
             v_split=binding._state.v_split,
             null_state_index=caps.null_state_index,
+            use_tma_and_stmatrix=use_tma_and_stmatrix,
         ),
         _CommitKernel(
             **geometry,

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-import sys
 
 import torch
 
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.compiler import current_compile_arch_key
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -61,29 +61,24 @@ def _hash_query(query):
 
 def _ple_uses_software_fp8(ordinal: int | None) -> bool:
     """Return True when the target device lacks hardware FP8 E4M3FN (< (8, 9))."""
-    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
-        "flashinfer.experimental.b12x._lib.compiler"
+    arch_key = current_compile_arch_key(ordinal)
+    if arch_key is None or len(arch_key) < 2:
+        return False
+    cap = arch_key[1]
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and (int(cap[0]), int(cap[1])) < (8, 9)
     )
-    if compiler is not None:
-        offline_ord = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
-        if offline_ord is not None:
-            target_ord = int(offline_ord) if ordinal is None else int(ordinal)
-            arch_keys = getattr(compiler, "_DEVICE_ARCH_KEYS", None)
-            if isinstance(arch_keys, dict):
-                arch_key = arch_keys.get(target_ord) or arch_keys.get(int(offline_ord))
-                if arch_key is not None and len(arch_key) >= 2:
-                    cap = arch_key[1]
-                    if isinstance(cap, (tuple, list)) and len(cap) == 2:
-                        return (int(cap[0]), int(cap[1])) < (8, 9)
-            return False
-    if not torch.cuda.is_available():
-        return False
-    try:
-        target = torch.cuda.current_device() if ordinal is None else int(ordinal)
-        cap = torch.cuda.get_device_capability(target)
+
+
+def _resolve_software_fp8(device) -> bool:
+    """Resolve software FP8 selection from a DetectedDevice's identity or ordinal."""
+    identity = getattr(device, "identity", None)
+    cap = getattr(identity, "compute_capability", None)
+    if isinstance(cap, (tuple, list)) and len(cap) == 2:
         return (int(cap[0]), int(cap[1])) < (8, 9)
-    except (AssertionError, RuntimeError, TypeError, ValueError):
-        return False
+    return _ple_uses_software_fp8(getattr(device, "ordinal", None))
 
 
 def _lookup_constants(query, *, software_fp8: bool = False):
@@ -106,7 +101,9 @@ def _lookup_constants(query, *, software_fp8: bool = False):
 
 
 @program_cache(scope="preparation")
-def compile_embedding(query_payload, config_payload, ordinal):
+def compile_embedding(
+    query_payload, config_payload, ordinal, *, software_fp8: bool | None = None
+):
     from . import _kernels as kernels
 
     query = PleEmbeddingQuery(**dict(query_payload))
@@ -117,7 +114,9 @@ def compile_embedding(query_payload, config_payload, ordinal):
     hash_programs = compile_hash(
         HASH_TUNING.encode_query(hash_query), {"backend": "triton"}, ordinal
     )
-    sw_fp8 = _ple_uses_software_fp8(ordinal)
+    sw_fp8 = (
+        _ple_uses_software_fp8(ordinal) if software_fp8 is None else bool(software_fp8)
+    )
     fp8_dtype = torch.uint8 if sw_fp8 else torch.float8_e4m3fn
     weight_dtype = {
         "bf16": torch.bfloat16,
@@ -339,12 +338,14 @@ def make_plan(
     )
 
     def compile_jobs(config, device):
+        sw_fp8 = _resolve_software_fp8(device)
         return (
             CompileJob.create(
                 "b12x.sequence.ple_embedding._preparation:compile_embedding",
                 TUNING.encode_query(query),
                 config.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
+                software_fp8=sw_fp8,
             ),
         )
 
@@ -354,8 +355,12 @@ def make_plan(
         )
 
     def materialize(selection, device):
+        sw_fp8 = _resolve_software_fp8(device)
         hash_programs, lookup, gather = compile_embedding(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
+            TUNING.encode_query(query),
+            selection.config.to_dict(),
+            device.ordinal,
+            software_fp8=sw_fp8,
         )
         load_programs((hash_programs, lookup, gather))
         hash_state = _HashState(
@@ -364,7 +369,6 @@ def make_plan(
             inputs.materialize(caps.device),
             hash_programs,
         )
-        sw_fp8 = _ple_uses_software_fp8(device.ordinal)
         return _EmbeddingState(
             query,
             layout,

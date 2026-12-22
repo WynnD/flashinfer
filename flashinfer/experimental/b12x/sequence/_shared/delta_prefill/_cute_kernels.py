@@ -17,8 +17,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import sys
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -27,7 +25,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x._lib.compiler import KernelCompileSpec
+from b12x._lib.compiler import KernelCompileSpec, current_compile_arch_key
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.intrinsics.atomics import (
@@ -53,32 +51,15 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
 
-def _delta_prefill_supports_tma_and_stmatrix() -> bool:
-    """Return True when the active compile/device target has major >= 9."""
-    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
-        "flashinfer.experimental.b12x._lib.compiler"
-    )
-    if compiler is not None:
-        offline_ord = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
-        if offline_ord is not None:
-            arch_keys = getattr(compiler, "_DEVICE_ARCH_KEYS", None)
-            if isinstance(arch_keys, dict):
-                arch_key = arch_keys.get(int(offline_ord))
-                if arch_key is not None and len(arch_key) >= 2:
-                    cap = arch_key[1]
-                    return (
-                        isinstance(cap, (tuple, list))
-                        and len(cap) == 2
-                        and int(cap[0]) >= 9
-                    )
-            return False
-    if not torch.cuda.is_available():
+def _delta_prefill_supports_tma_and_stmatrix(
+    device_ordinal: int | None = None,
+) -> bool:
+    """Return True when the target device or offline compile target has major >= 9."""
+    arch_key = current_compile_arch_key(device_ordinal)
+    if arch_key is None or len(arch_key) < 2:
         return False
-    try:
-        major, _ = torch.cuda.get_device_capability()
-        return int(major) >= 9
-    except (AssertionError, RuntimeError, TypeError, ValueError):
-        return False
+    cap = arch_key[1]
+    return isinstance(cap, (tuple, list)) and len(cap) == 2 and int(cap[0]) >= 9
 
 
 from b12x._lib.program_cache import register_program_cache
@@ -262,15 +243,26 @@ def _st_release_gpu_i32(gmem_addr: Int64, value: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _cp_async_mbarrier_arrive_noinc(mbar_addr: Int32, *, loc=None, ip=None):
+def _cp_async_mbarrier_arrive_noinc(
+    mbar_addr: Int32,
+    *,
+    use_shared_cta: bool | None = None,
+    loc=None,
+    ip=None,
+):
     """Arrive on ``mbar`` once every prior cp.async of this thread has landed.
 
     The arrival is one of the barrier's expected arrivals (``.noinc``), so the
     barrier must be initialized with a count that includes it.
     """
+    shared_cta = (
+        _delta_prefill_supports_tma_and_stmatrix()
+        if use_shared_cta is None
+        else bool(use_shared_cta)
+    )
     ptx = (
         "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];"
-        if _delta_prefill_supports_tma_and_stmatrix()
+        if shared_cta
         else "cp.async.mbarrier.arrive.noinc.shared.b64 [$0];"
     )
     llvm.inline_asm(
@@ -281,6 +273,8 @@ def _cp_async_mbarrier_arrive_noinc(mbar_addr: Int32, *, loc=None, ip=None):
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -1361,9 +1355,15 @@ class _RecurrenceKernel:
         ring_qkv: bool = False,
         ring_out: bool = False,
         linear_workspace: bool = False,
+        use_tma_and_stmatrix: bool | None = None,
     ) -> None:
         self.ring_qkv = bool(ring_qkv)
         self.ring_out = bool(ring_out)
+        self.use_tma_and_stmatrix = (
+            _delta_prefill_supports_tma_and_stmatrix()
+            if use_tma_and_stmatrix is None
+            else bool(use_tma_and_stmatrix)
+        )
         self.heads = int(heads)
         self.tiles_capacity = int(tiles_capacity)
         self.window_tiles = int(window_tiles)
@@ -1577,8 +1577,10 @@ class _RecurrenceKernel:
                 + (col8 & Int32(1)) * Int32(16)
             )
             _cp_async_16_zfill(dst, _pointer_address(v, element), src_bytes)
-        _cp_async_mbarrier_arrive_noinc(full_bar_u32)
-        if cutlass.const_expr(_delta_prefill_supports_tma_and_stmatrix()):
+        _cp_async_mbarrier_arrive_noinc(
+            full_bar_u32, use_shared_cta=self.use_tma_and_stmatrix
+        )
+        if cutlass.const_expr(self.use_tma_and_stmatrix):
             if lane == Int32(0):
                 cute.arch.fence_acq_rel_cta()
                 cute.arch.mbarrier_arrive_and_expect_tx(
@@ -1780,7 +1782,7 @@ class _RecurrenceKernel:
             finished_addr = shared_ptr_to_u32(finished_count.iterator)
             if thread == Int32(0):
                 finished_count[Int32(0)] = Int32(0)
-        if cutlass.const_expr(_delta_prefill_supports_tma_and_stmatrix()):
+        if cutlass.const_expr(self.use_tma_and_stmatrix):
             if thread == Int32(0):
                 for stage_index in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(full_bar + stage_index, Int32(33))
@@ -1886,9 +1888,7 @@ class _RecurrenceKernel:
                     stage = count % Int32(self.stages)
                     ring_index = ring_base + s_band[step]
                     if lane == Int32(0):
-                        if cutlass.const_expr(
-                            _delta_prefill_supports_tma_and_stmatrix()
-                        ):
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
                             cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
                         else:
                             while _mbarrier_test_wait_sm80(
@@ -1930,9 +1930,7 @@ class _RecurrenceKernel:
                                 Uint32(0x40000000),
                             )
                         cute.arch.sync_warp()
-                        if cutlass.const_expr(
-                            _delta_prefill_supports_tma_and_stmatrix()
-                        ):
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
                             cute.arch.mbarrier_arrive(full_bar + stage)
                             if lane == Int32(0):
                                 cute.arch.mbarrier_arrive(full_bar + stage)
@@ -2067,9 +2065,7 @@ class _RecurrenceKernel:
                         stage = count % Int32(self.stages)
                         token_base = start + local * Int32(_CHUNK)
                         rows_live = cutlass.min(Int32(_CHUNK), end - token_base)
-                        if cutlass.const_expr(
-                            _delta_prefill_supports_tma_and_stmatrix()
-                        ):
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
                             cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
                         else:
                             while _mbarrier_test_wait_sm80(
@@ -2329,9 +2325,7 @@ class _RecurrenceKernel:
                                     self._group_reduce(out, red_c, group, kq, lane)
                                 if group_lead:
                                     # Phase A has consumed this group's V tile; reuse it for output.
-                                    if cutlass.const_expr(
-                                        _delta_prefill_supports_tma_and_stmatrix()
-                                    ):
+                                    if cutlass.const_expr(self.use_tma_and_stmatrix):
                                         output_tile_addr = (
                                             v_addr
                                             + group * Int32(512)
@@ -2621,9 +2615,7 @@ class _RecurrenceKernel:
                                 zero_announced = cutlass.Boolean(True)
                         # Every read of this stage is done: fence generic SMEM reads
                         # against async cp.async.bulk refills before releasing to the producer.
-                        if cutlass.const_expr(
-                            _delta_prefill_supports_tma_and_stmatrix()
-                        ):
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
                             cute.arch.fence_view_async_shared()
                             cute.arch.sync_warp()
                             if lane == Int32(0):
@@ -2719,6 +2711,9 @@ class _RecurrenceKernel:
 def _recurrence_key(binding: Binding) -> tuple[object, ...]:
     caps = binding._state.caps
     plan = binding._state
+    use_tma_and_stmatrix = _delta_prefill_supports_tma_and_stmatrix(
+        binding.output.device.index
+    )
     key = (
         "recurrence",
         binding.output.device.index,
@@ -2738,6 +2733,8 @@ def _recurrence_key(binding: Binding) -> tuple[object, ...]:
         key = (*key, "scalar_gate")
     if getattr(plan, "linear_workspace", False):
         key = (*key, "linear_workspace")
+    if not use_tma_and_stmatrix:
+        key = (*key, "sm8x")
     return (
         (*key, "max_sequence_tiles", plan.max_sequence_tiles)
         if plan.max_sequence_tiles
@@ -2782,6 +2779,9 @@ def _compile_recurrence(
         return key, cached
     caps = binding._state.caps
     index_type = _numeric_type(binding.initial_state_indices.dtype)
+    use_tma_and_stmatrix = _delta_prefill_supports_tma_and_stmatrix(
+        binding.output.device.index
+    )
     kernel = _RecurrenceKernel(
         heads=caps.heads,
         tiles_capacity=caps.tiles_capacity,
@@ -2799,6 +2799,7 @@ def _compile_recurrence(
         ring_qkv=ring_qkv,
         ring_out=ring_out,
         linear_workspace=linear_workspace,
+        use_tma_and_stmatrix=use_tma_and_stmatrix,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(

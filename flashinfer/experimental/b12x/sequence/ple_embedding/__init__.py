@@ -51,6 +51,7 @@ META = OpMeta(
         "is_supported",
     ),
     dtypes=("bf16", "fp8_e4m3", "nvfp4", "int64"),
+    archs=("sm80", "sm86", "sm89", "sm120a", "sm121a"),
     recipes=(
         "packed_eos_bounded_bf16",
         "packed_eos_bounded_fp8_per_tensor",

@@ -59,6 +59,7 @@ META = OpMeta(
         "segment_summarize",
     ),
     dtypes=("bf16", "fp32", "int32", "int64"),
+    archs=("sm80", "sm86", "sm89", "sm120a", "sm121a"),
     recipes=("lower_bounded_kda",),
     provenance=Provenance(
         repo="https://github.com/lukealonso/b12x",
