@@ -1,4 +1,4 @@
-"""Prepared contiguous batched and packed-varlen attention for SM12x."""
+"""Prepared contiguous batched and packed-varlen attention for SM8x/SM12x."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ META = OpMeta(
         "run_batched",
         "is_supported",
     ),
+    archs=("sm80", "sm86", "sm89", "sm120a", "sm121a"),
     dtypes=("bf16", "fp16"),
     provenance=Provenance(
         repo="https://github.com/lukealonso/b12x",

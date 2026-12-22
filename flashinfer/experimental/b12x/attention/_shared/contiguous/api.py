@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import cuda.bindings.driver as cuda
@@ -16,6 +17,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import (
     KernelCompileSpec,
+    current_compile_arch_key,
 )
 from b12x._lib.compiler import (
     compile as b12x_compile,
@@ -1158,7 +1160,28 @@ class _VarlenAttentionForwardLaunch:
         )
 
 
-@program_cache
+def _cuda_device_context(device_index: int):
+    if torch.cuda.is_available():
+        return torch.cuda.device(device_index)
+    return nullcontext()
+
+
+def _attention_compile_arch_context_key(*args, **kwargs):
+    del args, kwargs
+    return (current_compile_arch_key(),)
+
+
+def _attention_plan_arch_context_key(*args, **kwargs):
+    device_index = kwargs.get("device_index", args[3] if len(args) > 3 else None)
+    return (current_compile_arch_key(device_index),)
+
+
+def _varlen_plan_arch_context_key(*args, **kwargs):
+    device_index = kwargs.get("device_index", args[5] if len(args) > 5 else None)
+    return (current_compile_arch_key(device_index),)
+
+
+@program_cache(context_key=_attention_compile_arch_context_key)
 def _compile_attention(
     q_shape: tuple[int, ...],
     k_shape: tuple[int, ...],
@@ -1213,7 +1236,7 @@ def _compile_attention(
     )
 
 
-@program_cache
+@program_cache(context_key=_attention_compile_arch_context_key)
 def _compile_varlen_attention(
     q_shape: tuple[int, ...],
     k_shape: tuple[int, ...],
@@ -1308,7 +1331,7 @@ def _compile_varlen_attention(
     )
 
 
-@program_cache
+@program_cache(context_key=_attention_plan_arch_context_key)
 def _get_attention_plan(
     q_shape: tuple[int, ...],
     k_shape: tuple[int, ...],
@@ -1332,6 +1355,19 @@ def _get_attention_plan(
         logical_q_rows_static,
         logical_total_q_rows,
     ) = _attention_logical_dims(q_shape, k_shape)
+    with _cuda_device_context(device_index):
+        compiled = _compile_attention(
+            q_shape,
+            k_shape,
+            v_shape,
+            dtype,
+            causal,
+            window_size_left,
+            window_size_right,
+            has_attention_sink_bias,
+            tile_m,
+            tile_n,
+        )
     plan = AttentionPlan(
         key=AttentionPlanKey(
             q_shape=q_shape,
@@ -1354,24 +1390,13 @@ def _get_attention_plan(
             logical_q_rows_static=logical_q_rows_static,
             logical_total_q_rows=logical_total_q_rows,
         ),
-        compiled=_compile_attention(
-            q_shape,
-            k_shape,
-            v_shape,
-            dtype,
-            causal,
-            window_size_left,
-            window_size_right,
-            has_attention_sink_bias,
-            tile_m,
-            tile_n,
-        ),
+        compiled=compiled,
         cutlass_dtype=_torch_to_cutlass_dtype(dtype),
     )
     return attach_programs(plan, plan.compiled)
 
 
-@program_cache
+@program_cache(context_key=_varlen_plan_arch_context_key)
 def _get_varlen_attention_plan(
     q_shape: tuple[int, ...],
     k_shape: tuple[int, ...],
@@ -1413,6 +1438,30 @@ def _get_varlen_attention_plan(
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
     )
+    with _cuda_device_context(device_index):
+        compiled = _compile_varlen_attention(
+            q_shape,
+            k_shape,
+            v_shape,
+            cu_seqlens_q_shape,
+            cu_seqlens_k_shape,
+            dtype,
+            causal,
+            window_size_left,
+            window_size_right,
+            has_attention_sink_bias,
+            max_seqlen_q,
+            max_seqlen_k,
+            tile_m,
+            tile_n,
+            block_sparse,
+            num_q_tiles,
+            total_blocks_cap,
+            per_segment_tiles,
+            q_stride=q_stride,
+            k_stride=k_stride,
+            v_stride=v_stride,
+        )
     plan = VarlenAttentionPlan(
         key=VarlenAttentionPlanKey(
             q_shape=q_shape,
@@ -1444,29 +1493,7 @@ def _get_varlen_attention_plan(
             logical_q_rows_static=logical_q_rows_static,
             logical_total_q_rows=logical_total_q_rows,
         ),
-        compiled=_compile_varlen_attention(
-            q_shape,
-            k_shape,
-            v_shape,
-            cu_seqlens_q_shape,
-            cu_seqlens_k_shape,
-            dtype,
-            causal,
-            window_size_left,
-            window_size_right,
-            has_attention_sink_bias,
-            max_seqlen_q,
-            max_seqlen_k,
-            tile_m,
-            tile_n,
-            block_sparse,
-            num_q_tiles,
-            total_blocks_cap,
-            per_segment_tiles,
-            q_stride=q_stride,
-            k_stride=k_stride,
-            v_stride=v_stride,
-        ),
+        compiled=compiled,
         cutlass_dtype=_torch_to_cutlass_dtype(dtype),
     )
     return attach_programs(plan, plan.compiled)

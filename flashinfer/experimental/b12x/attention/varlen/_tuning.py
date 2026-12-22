@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from b12x._lib.gating import is_sm8x_arch
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
 )
@@ -97,7 +98,7 @@ def _is_sm121_device(device: DeviceIdentity | None) -> bool:
 
 
 def _is_sm8x_device(device: DeviceIdentity | None) -> bool:
-    return device is not None and device.compute_capability[0] == 8
+    return device is not None and is_sm8x_arch(device.compute_capability)
 
 
 def _is_sm121_aligned_causal_dims(query: VarlenAttentionQuery) -> bool:

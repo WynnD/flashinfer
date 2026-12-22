@@ -164,15 +164,9 @@ def warp_mma_gemm_rs(
 
 def _is_sm8x_target() -> bool:
     """Return True when the active compile target is SM8x (Ampere/Ada, no TMA)."""
-    from b12x._lib.compiler import _device_arch_key
+    from b12x._lib.compiler import is_sm8x_compile_target
 
-    arch_key = _device_arch_key()
-    return (
-        arch_key is not None
-        and len(arch_key) >= 2
-        and isinstance(arch_key[1], tuple)
-        and arch_key[1][0] == 8
-    )
+    return is_sm8x_compile_target()
 
 
 class ContiguousAttentionForwardKernel:
@@ -216,11 +210,16 @@ class ContiguousAttentionForwardKernel:
         self.is_causal = is_causal
         self.is_local = is_local
         self._use_sm8x_cpasync = _is_sm8x_target()
+        # SM8x cp.async iterates per query head directly without GQA-packed TMA layouts.
         self.pack_gqa = False if self._use_sm8x_cpasync else pack_gqa
         self.tile_m = tile_m
         self.tile_n = tile_n
         self.num_threads = num_threads
         self.num_stages = num_stages
+        if self._use_sm8x_cpasync and self.num_stages != 1:
+            raise ValueError(
+                f"SM8x cp.async attention requires num_stages=1, got {self.num_stages}"
+            )
         self.is_block_sparse = is_block_sparse
         self.per_segment_tiles = per_segment_tiles
         if math_phase not in ("flash", "statistics", "normalized"):
@@ -244,7 +243,7 @@ class ContiguousAttentionForwardKernel:
         assert self.num_compute_warps >= 1
         self.num_threads_per_warp = 32
         self.producer_warp_idx = self.num_compute_warps
-        self.use_tma_KV = True
+        self.use_tma_KV = not self._use_sm8x_cpasync
 
     def _check_type(
         self,
@@ -331,49 +330,18 @@ class ContiguousAttentionForwardKernel:
 
         universal_copy_bits = 128
         async_copy_elems = universal_copy_bits // self.dtype.width
-        atom_async_copy = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
-            self.dtype,
-            num_bits_per_copy=universal_copy_bits,
-        )
         atom_universal_copy = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(),
             self.dtype,
             num_bits_per_copy=universal_copy_bits,
         )
-        tQK_shape_dim_1 = sQ_layout_atom.outer.shape[1] // async_copy_elems
-        assert self.num_Q_load_threads % tQK_shape_dim_1 == 0
-        assert self.num_producer_threads % tQK_shape_dim_1 == 0
-        tQ_layout = cute.make_ordered_layout(
-            (self.num_Q_load_threads // tQK_shape_dim_1, tQK_shape_dim_1),
-            order=(1, 0),
-        )
-        tK_layout = cute.make_ordered_layout(
-            (self.num_producer_threads // tQK_shape_dim_1, tQK_shape_dim_1),
-            order=(1, 0),
-        )
-        assert self.tile_m % tQ_layout.shape[0] == 0
         tV_shape_dim_1 = sV_layout_atom.outer.shape[1] // async_copy_elems
-        tV_layout = cute.make_ordered_layout(
-            (self.num_producer_threads // tV_shape_dim_1, tV_shape_dim_1),
-            order=(1, 0),
-        )
         tO_layout = cute.make_ordered_layout(
             (self.num_epilogue_threads // tV_shape_dim_1, tV_shape_dim_1),
             order=(1, 0),
         )
         assert self.tile_m % tO_layout.shape[0] == 0
-        vQKV_layout = cute.make_layout((1, async_copy_elems))
-        vO_layout = vQKV_layout
-        self.gmem_tiled_copy_Q = cute.make_tiled_copy_tv(
-            atom_async_copy, tQ_layout, vQKV_layout
-        )
-        self.gmem_tiled_copy_K = cute.make_tiled_copy_tv(
-            atom_async_copy, tK_layout, vQKV_layout
-        )
-        self.gmem_tiled_copy_V = cute.make_tiled_copy_tv(
-            atom_async_copy, tV_layout, vQKV_layout
-        )
+        vO_layout = cute.make_layout((1, async_copy_elems))
         self.gmem_tiled_copy_O = cute.make_tiled_copy_tv(
             atom_universal_copy, tO_layout, vO_layout
         )
@@ -386,6 +354,38 @@ class ContiguousAttentionForwardKernel:
             )
             self.sm8x_copy_V, self.sm8x_copy_V_threads = self._make_sm8x_tiled_copy(
                 self.tile_n, self.tile_hdimv
+            )
+        else:
+            atom_async_copy = cute.make_copy_atom(
+                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+                self.dtype,
+                num_bits_per_copy=universal_copy_bits,
+            )
+            tQK_shape_dim_1 = sQ_layout_atom.outer.shape[1] // async_copy_elems
+            assert self.num_Q_load_threads % tQK_shape_dim_1 == 0
+            assert self.num_producer_threads % tQK_shape_dim_1 == 0
+            tQ_layout = cute.make_ordered_layout(
+                (self.num_Q_load_threads // tQK_shape_dim_1, tQK_shape_dim_1),
+                order=(1, 0),
+            )
+            tK_layout = cute.make_ordered_layout(
+                (self.num_producer_threads // tQK_shape_dim_1, tQK_shape_dim_1),
+                order=(1, 0),
+            )
+            assert self.tile_m % tQ_layout.shape[0] == 0
+            tV_layout = cute.make_ordered_layout(
+                (self.num_producer_threads // tV_shape_dim_1, tV_shape_dim_1),
+                order=(1, 0),
+            )
+            vQKV_layout = vO_layout
+            self.gmem_tiled_copy_Q = cute.make_tiled_copy_tv(
+                atom_async_copy, tQ_layout, vQKV_layout
+            )
+            self.gmem_tiled_copy_K = cute.make_tiled_copy_tv(
+                atom_async_copy, tK_layout, vQKV_layout
+            )
+            self.gmem_tiled_copy_V = cute.make_tiled_copy_tv(
+                atom_async_copy, tV_layout, vQKV_layout
             )
 
     @staticmethod
@@ -656,16 +656,22 @@ class ContiguousAttentionForwardKernel:
             )
         )
 
-        self.num_threads = (self.num_compute_warps + 1) * self.num_threads_per_warp
         self.num_mma_threads = self.num_compute_warps * self.num_threads_per_warp
-        self.num_producer_threads = self.num_threads_per_warp
         self.num_Q_load_threads = self.num_mma_threads
         self.num_epilogue_threads = self.num_mma_threads
-        self.num_mma_regs = 248
-        self.num_producer_regs = 80
-        self.use_tma_Q = True
-        self.use_tma_KV = True
         self.use_tma_O = False
+        if const_expr(self._use_sm8x_cpasync):
+            self.num_threads = self.num_mma_threads
+            self.num_producer_threads = 0
+            self.use_tma_Q = False
+            self.use_tma_KV = False
+        else:
+            self.num_threads = (self.num_compute_warps + 1) * self.num_threads_per_warp
+            self.num_producer_threads = self.num_threads_per_warp
+            self.num_mma_regs = 248
+            self.num_producer_regs = 80
+            self.use_tma_Q = True
+            self.use_tma_KV = True
 
         mQ, mK, mV, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mO)]
         Q_layout_transpose = (
@@ -731,7 +737,7 @@ class ContiguousAttentionForwardKernel:
         if const_expr(self.launch_smem_bytes > smem_capacity):
             raise ValueError(
                 f"contiguous typed shared storage requires {self.launch_smem_bytes} B, "
-                f"but SM120 permits {smem_capacity} B per CTA"
+                f"but target shared-memory budget permits {smem_capacity} B per CTA"
             )
 
         if const_expr(self.pack_gqa):
@@ -1176,6 +1182,189 @@ class ContiguousAttentionForwardKernel:
             pipeline_v.producer_tail(kv_producer_state.clone())
 
     @cute.jit
+    def _apply_score_mask_and_softmax(
+        self,
+        acc_S: cute.Tensor,
+        acc_O: cute.Tensor,
+        n_block: Int32,
+        softmax: Softmax,
+        mask_fn: Callable,
+        is_first_n_block: cutlass.Constexpr = False,
+    ):
+        if const_expr(self.math_phase != "flash"):
+            rounded = acc_S.load().to(self.dtype).to(Float32)
+            acc_S.store((rounded * softmax.softmax_scale).to(self.dtype).to(Float32))
+        mask_fn(acc_S, n_block=n_block)
+        if const_expr(self.math_phase == "normalized"):
+            softmax.normalized_probabilities(acc_S)
+        else:
+            row_scale = softmax.online_softmax(
+                acc_S, is_first=is_first_n_block, check_inf=True
+            )
+            if const_expr(self.math_phase == "flash"):
+                softmax.rescale_O(acc_O, row_scale)
+
+    @cute.jit
+    def _apply_pv_mma(
+        self,
+        thr_mma_pv: cute.TiledMma,
+        acc_O: cute.Tensor,
+        tOrP: cute.Tensor,
+        tOrVt: cute.Tensor,
+        tOsVt_stage: cute.Tensor,
+        smem_thr_copy_V: cute.TiledCopy,
+        seqlen: SeqlenInfoQK,
+        n_block: Int32,
+        is_first_n_block: cutlass.Constexpr = False,
+        mask_v_bounds: cutlass.Constexpr = False,
+        valid_k_hi: Optional[Int32] = None,
+        valid_k_lo: Optional[Int32] = None,
+    ):
+        n_block_base = n_block * self.tile_n
+        warp_mma_gemm_rs(
+            thr_mma_pv,
+            acc_O,
+            tOrP,
+            tOrVt,
+            tOsVt_stage,
+            smem_thr_copy_V,
+            tCcB=thr_mma_pv.partition_B(
+                cute.make_identity_tensor((self.tile_hdimv, self.tile_n))
+            )
+            if const_expr(is_first_n_block or self.is_block_sparse or mask_v_bounds)
+            else None,
+            valid_k=(
+                valid_k_hi - n_block_base
+                if const_expr(valid_k_hi is not None)
+                else seqlen.seqlen_k - n_block_base
+            ),
+            valid_k_lo=(
+                valid_k_lo - n_block_base
+                if const_expr(valid_k_lo is not None)
+                else None
+            ),
+        )
+
+    @cute.jit
+    def _init_softmax_for_tile(
+        self,
+        softmax: Softmax,
+        m_block: Int32,
+        taccOcO_mn: cute.Tensor,
+        seqlen: SeqlenInfoQK,
+        head_idx: Int32,
+        aux_tensors,
+    ):
+        softmax.reset()
+        if const_expr(self.math_phase == "normalized"):
+            for r in cutlass.range_constexpr(softmax.num_rows):
+                normalization_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
+                if normalization_row < seqlen.seqlen_q:
+                    softmax.row_max[r] = aux_tensors[0][
+                        head_idx, seqlen.offset_q + normalization_row
+                    ]
+                    softmax.row_sum[r] = aux_tensors[1][
+                        head_idx, seqlen.offset_q + normalization_row
+                    ]
+
+    @cute.jit
+    def _compute_tile_k_valid_bounds(
+        self,
+        m_block: Int32,
+        seqlen: SeqlenInfoQK,
+        block_info: BlockInfo,
+    ):
+        m_idx_min = m_block * self.tile_m
+        m_idx_max_excl = (m_block + 1) * self.tile_m
+        if const_expr(self.pack_gqa and self.qhead_per_kvhead > 1):
+            m_idx_min = m_idx_min // self.qhead_per_kvhead
+            m_idx_max_excl = cute.ceil_div(m_idx_max_excl, self.qhead_per_kvhead)
+        m_idx_max_excl = cutlass.min(m_idx_max_excl, seqlen.seqlen_q)
+        q_to_k_offset = seqlen.seqlen_k - seqlen.seqlen_q
+        tile_k_valid_hi = seqlen.seqlen_k
+        if const_expr(self.is_causal):
+            tile_k_valid_hi = cutlass.min(
+                tile_k_valid_hi, m_idx_max_excl + q_to_k_offset
+            )
+        if const_expr(self.is_local and block_info.window_size_right is not None):
+            tile_k_valid_hi = cutlass.min(
+                tile_k_valid_hi,
+                m_idx_max_excl + q_to_k_offset + block_info.window_size_right,
+            )
+        tile_k_valid_lo = (
+            cutlass.max(
+                m_idx_min + q_to_k_offset - block_info.window_size_left,
+                Int32(0),
+            )
+            if const_expr(self.is_local and block_info.window_size_left is not None)
+            else None
+        )
+        return tile_k_valid_hi, tile_k_valid_lo
+
+    @cute.jit
+    def _finalize_and_epilogue(
+        self,
+        acc_O: cute.Tensor,
+        softmax: Softmax,
+        taccOcO_mn: cute.Tensor,
+        mO: cute.Tensor,
+        mLSE: Optional[cute.Tensor],
+        sO: cute.Tensor,
+        seqlen: SeqlenInfoQK,
+        gmem_tiled_copy_O: cute.TiledCopy,
+        tma_atom_O: Optional[cute.CopyAtom],
+        tiled_mma_pv: cute.TiledMma,
+        tidx: Int32,
+        m_block: Int32,
+        head_idx: Int32,
+        batch_idx: Int32,
+        mAttentionSinkBias: cute.Tensor,
+        has_attention_sink_bias: cutlass.Constexpr,
+        aux_tensors,
+    ):
+        sink_val = None
+        if const_expr(has_attention_sink_bias):
+            sink_val = cute.make_rmem_tensor(softmax.num_rows, Float32)
+            for r in cutlass.range_constexpr(softmax.num_rows):
+                if const_expr(self.pack_gqa):
+                    row_idx = m_block * self.tile_m + taccOcO_mn[r, 0][0]
+                    q_token_idx = row_idx // self.qhead_per_kvhead
+                    q_head_in_group = row_idx - q_token_idx * self.qhead_per_kvhead
+                    q_head_idx = head_idx * self.qhead_per_kvhead + q_head_in_group
+                else:
+                    q_head_idx = head_idx
+                sink_val[r] = mAttentionSinkBias[q_head_idx]
+        if const_expr(self.math_phase == "statistics"):
+            row_inverse_sum = softmax.finalize()
+            if taccOcO_mn[0, 0][1] == 0:
+                for r in cutlass.range_constexpr(softmax.num_rows):
+                    statistics_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
+                    if statistics_row < seqlen.seqlen_q:
+                        absolute_row = seqlen.offset_q + statistics_row
+                        aux_tensors[0][head_idx, absolute_row] = softmax.row_max[r]
+                        aux_tensors[1][head_idx, absolute_row] = row_inverse_sum[r]
+                        mLSE[absolute_row, head_idx] = softmax.row_sum[r]
+        else:
+            if const_expr(self.math_phase == "flash"):
+                row_scale = softmax.finalize(sink_val=sink_val)
+                softmax.rescale_O(acc_O, row_scale)
+            self.epilogue(
+                acc_O,
+                softmax.row_sum,
+                mO,
+                mLSE if const_expr(self.math_phase == "flash") else None,
+                sO,
+                seqlen,
+                gmem_tiled_copy_O,
+                tma_atom_O,
+                tiled_mma_pv,
+                tidx,
+                m_block,
+                head_idx,
+                batch_idx,
+            )
+
+    @cute.jit
     def mma_one_n_block(
         self,
         n_block: Int32,
@@ -1230,18 +1419,14 @@ class ContiguousAttentionForwardKernel:
         )
         pipeline_k.consumer_release(kv_consumer_state)
 
-        if const_expr(self.math_phase != "flash"):
-            rounded = acc_S.load().to(self.dtype).to(Float32)
-            acc_S.store((rounded * softmax.softmax_scale).to(self.dtype).to(Float32))
-        mask_fn(acc_S, n_block=n_block)
-        if const_expr(self.math_phase == "normalized"):
-            softmax.normalized_probabilities(acc_S)
-        else:
-            row_scale = softmax.online_softmax(
-                acc_S, is_first=is_first_n_block, check_inf=True
-            )
-            if const_expr(self.math_phase == "flash"):
-                softmax.rescale_O(acc_O, row_scale)
+        self._apply_score_mask_and_softmax(
+            acc_S,
+            acc_O,
+            n_block,
+            softmax,
+            mask_fn,
+            is_first_n_block=is_first_n_block,
+        )
 
         if const_expr(self.math_phase != "statistics"):
             rP = cute.make_fragment_like(acc_S, self.dtype)
@@ -1251,8 +1436,7 @@ class ContiguousAttentionForwardKernel:
             pipeline_v.consumer_wait(
                 kv_consumer_state, pipeline_v.consumer_try_wait(kv_consumer_state)
             )
-            n_block_base = n_block * self.tile_n
-            warp_mma_gemm_rs(
+            self._apply_pv_mma(
                 thr_mma_pv,
                 acc_O,
                 tOrP,
@@ -1264,21 +1448,12 @@ class ContiguousAttentionForwardKernel:
                     kv_consumer_state.index if const_expr(self.num_stages > 1) else 0,
                 ],
                 smem_thr_copy_V,
-                tCcB=thr_mma_pv.partition_B(
-                    cute.make_identity_tensor((self.tile_hdimv, self.tile_n))
-                )
-                if const_expr(is_first_n_block or self.is_block_sparse or mask_v_bounds)
-                else None,
-                valid_k=(
-                    valid_k_hi - n_block_base
-                    if const_expr(valid_k_hi is not None)
-                    else seqlen.seqlen_k - n_block_base
-                ),
-                valid_k_lo=(
-                    valid_k_lo - n_block_base
-                    if const_expr(valid_k_lo is not None)
-                    else None
-                ),
+                seqlen,
+                n_block,
+                is_first_n_block=is_first_n_block,
+                mask_v_bounds=mask_v_bounds,
+                valid_k_hi=valid_k_hi,
+                valid_k_lo=valid_k_lo,
             )
             pipeline_v.consumer_release(kv_consumer_state)
         kv_consumer_state.advance()
@@ -1362,17 +1537,9 @@ class ContiguousAttentionForwardKernel:
             cute.arch.mbarrier_wait(mbar_ptr_Q, phase=q_consumer_phase)
             q_consumer_phase ^= 1
 
-            softmax.reset()
-            if const_expr(self.math_phase == "normalized"):
-                for r in cutlass.range_constexpr(softmax.num_rows):
-                    normalization_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
-                    if normalization_row < seqlen.seqlen_q:
-                        softmax.row_max[r] = aux_tensors[0][
-                            head_idx, seqlen.offset_q + normalization_row
-                        ]
-                        softmax.row_sum[r] = aux_tensors[1][
-                            head_idx, seqlen.offset_q + normalization_row
-                        ]
+            self._init_softmax_for_tile(
+                softmax, m_block, taccOcO_mn, seqlen, head_idx, aux_tensors
+            )
             acc_O.fill(0.0)
             kv_consumer_state = b12x_pipeline.make_pipeline_state_simple(
                 cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
@@ -1431,36 +1598,8 @@ class ContiguousAttentionForwardKernel:
                         aux_tensors=aux_tensors,
                     )
             else:
-                m_idx_min = m_block * self.tile_m
-                m_idx_max_excl = (m_block + 1) * self.tile_m
-                if const_expr(self.pack_gqa and self.qhead_per_kvhead > 1):
-                    m_idx_min = m_idx_min // self.qhead_per_kvhead
-                    m_idx_max_excl = cute.ceil_div(
-                        m_idx_max_excl, self.qhead_per_kvhead
-                    )
-                m_idx_max_excl = cutlass.min(m_idx_max_excl, seqlen.seqlen_q)
-                q_to_k_offset = seqlen.seqlen_k - seqlen.seqlen_q
-                tile_k_valid_hi = seqlen.seqlen_k
-                if const_expr(self.is_causal):
-                    tile_k_valid_hi = cutlass.min(
-                        tile_k_valid_hi, m_idx_max_excl + q_to_k_offset
-                    )
-                if const_expr(
-                    self.is_local and block_info.window_size_right is not None
-                ):
-                    tile_k_valid_hi = cutlass.min(
-                        tile_k_valid_hi,
-                        m_idx_max_excl + q_to_k_offset + block_info.window_size_right,
-                    )
-                tile_k_valid_lo = (
-                    cutlass.max(
-                        m_idx_min + q_to_k_offset - block_info.window_size_left,
-                        Int32(0),
-                    )
-                    if const_expr(
-                        self.is_local and block_info.window_size_left is not None
-                    )
-                    else None
+                tile_k_valid_hi, tile_k_valid_lo = self._compute_tile_k_valid_bounds(
+                    m_block, seqlen, block_info
                 )
                 n_block_min, n_block_max = block_info.get_n_block_min_max(
                     seqlen, m_block
@@ -1610,47 +1749,25 @@ class ContiguousAttentionForwardKernel:
                                 valid_k_lo=tile_k_valid_lo,
                             )
 
-            sink_val = None
-            if const_expr(has_attention_sink_bias):
-                sink_val = cute.make_rmem_tensor(softmax.num_rows, Float32)
-                for r in cutlass.range_constexpr(softmax.num_rows):
-                    if const_expr(self.pack_gqa):
-                        row_idx = m_block * self.tile_m + taccOcO_mn[r, 0][0]
-                        q_token_idx = row_idx // self.qhead_per_kvhead
-                        q_head_in_group = row_idx - q_token_idx * self.qhead_per_kvhead
-                        q_head_idx = head_idx * self.qhead_per_kvhead + q_head_in_group
-                    else:
-                        q_head_idx = head_idx
-                    sink_val[r] = mAttentionSinkBias[q_head_idx]
-            if const_expr(self.math_phase == "statistics"):
-                row_inverse_sum = softmax.finalize()
-                if taccOcO_mn[0, 0][1] == 0:
-                    for r in cutlass.range_constexpr(softmax.num_rows):
-                        statistics_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
-                        if statistics_row < seqlen.seqlen_q:
-                            absolute_row = seqlen.offset_q + statistics_row
-                            aux_tensors[0][head_idx, absolute_row] = softmax.row_max[r]
-                            aux_tensors[1][head_idx, absolute_row] = row_inverse_sum[r]
-                            mLSE[absolute_row, head_idx] = softmax.row_sum[r]
-            else:
-                if const_expr(self.math_phase == "flash"):
-                    row_scale = softmax.finalize(sink_val=sink_val)
-                    softmax.rescale_O(acc_O, row_scale)
-                self.epilogue(
-                    acc_O,
-                    softmax.row_sum,
-                    mO,
-                    mLSE if const_expr(self.math_phase == "flash") else None,
-                    sO,
-                    seqlen,
-                    gmem_tiled_copy_O,
-                    tma_atom_O,
-                    tiled_mma_pv,
-                    tidx,
-                    m_block,
-                    head_idx,
-                    batch_idx,
-                )
+            self._finalize_and_epilogue(
+                acc_O,
+                softmax,
+                taccOcO_mn,
+                mO,
+                mLSE,
+                sO,
+                seqlen,
+                gmem_tiled_copy_O,
+                tma_atom_O,
+                tiled_mma_pv,
+                tidx,
+                m_block,
+                head_idx,
+                batch_idx,
+                mAttentionSinkBias,
+                has_attention_sink_bias,
+                aux_tensors,
+            )
 
             cute.arch.fence_view_async_shared()
             cute.arch.barrier(
@@ -1794,18 +1911,14 @@ class ContiguousAttentionForwardKernel:
             smem_thr_copy_K,
         )
 
-        if const_expr(self.math_phase != "flash"):
-            rounded = acc_S.load().to(self.dtype).to(Float32)
-            acc_S.store((rounded * softmax.softmax_scale).to(self.dtype).to(Float32))
-        mask_fn(acc_S, n_block=n_block)
-        if const_expr(self.math_phase == "normalized"):
-            softmax.normalized_probabilities(acc_S)
-        else:
-            row_scale = softmax.online_softmax(
-                acc_S, is_first=is_first_n_block, check_inf=True
-            )
-            if const_expr(self.math_phase == "flash"):
-                softmax.rescale_O(acc_O, row_scale)
+        self._apply_score_mask_and_softmax(
+            acc_S,
+            acc_O,
+            n_block,
+            softmax,
+            mask_fn,
+            is_first_n_block=is_first_n_block,
+        )
 
         if const_expr(self.math_phase != "statistics"):
             rP = cute.make_fragment_like(acc_S, self.dtype)
@@ -1814,29 +1927,19 @@ class ContiguousAttentionForwardKernel:
 
             cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
-            n_block_base = n_block * self.tile_n
-            warp_mma_gemm_rs(
+            self._apply_pv_mma(
                 thr_mma_pv,
                 acc_O,
                 tOrP,
                 tOrVt,
                 tOsVt[None, None, None, 0],
                 smem_thr_copy_V,
-                tCcB=thr_mma_pv.partition_B(
-                    cute.make_identity_tensor((self.tile_hdimv, self.tile_n))
-                )
-                if const_expr(is_first_n_block or self.is_block_sparse or mask_v_bounds)
-                else None,
-                valid_k=(
-                    valid_k_hi - n_block_base
-                    if const_expr(valid_k_hi is not None)
-                    else seqlen.seqlen_k - n_block_base
-                ),
-                valid_k_lo=(
-                    valid_k_lo - n_block_base
-                    if const_expr(valid_k_lo is not None)
-                    else None
-                ),
+                seqlen,
+                n_block,
+                is_first_n_block=is_first_n_block,
+                mask_v_bounds=mask_v_bounds,
+                valid_k_hi=valid_k_hi,
+                valid_k_lo=valid_k_lo,
             )
         cute.arch.sync_threads()
 
@@ -2007,17 +2110,9 @@ class ContiguousAttentionForwardKernel:
             cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
-            softmax.reset()
-            if const_expr(self.math_phase == "normalized"):
-                for r in cutlass.range_constexpr(softmax.num_rows):
-                    normalization_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
-                    if normalization_row < seqlen.seqlen_q:
-                        softmax.row_max[r] = aux_tensors[0][
-                            head_idx, seqlen.offset_q + normalization_row
-                        ]
-                        softmax.row_sum[r] = aux_tensors[1][
-                            head_idx, seqlen.offset_q + normalization_row
-                        ]
+            self._init_softmax_for_tile(
+                softmax, m_block, taccOcO_mn, seqlen, head_idx, aux_tensors
+            )
             acc_O.fill(0.0)
 
             mask = AttentionMask(
@@ -2075,32 +2170,8 @@ class ContiguousAttentionForwardKernel:
                         partial(mask_fn, mask_seqlen=True),
                     )
             else:
-                m_idx_min = m_block * self.tile_m
-                m_idx_max_excl = cutlass.min(
-                    (m_block + 1) * self.tile_m, seqlen.seqlen_q
-                )
-                q_to_k_offset = seqlen.seqlen_k - seqlen.seqlen_q
-                tile_k_valid_hi = seqlen.seqlen_k
-                if const_expr(self.is_causal):
-                    tile_k_valid_hi = cutlass.min(
-                        tile_k_valid_hi, m_idx_max_excl + q_to_k_offset
-                    )
-                if const_expr(
-                    self.is_local and block_info.window_size_right is not None
-                ):
-                    tile_k_valid_hi = cutlass.min(
-                        tile_k_valid_hi,
-                        m_idx_max_excl + q_to_k_offset + block_info.window_size_right,
-                    )
-                tile_k_valid_lo = (
-                    cutlass.max(
-                        m_idx_min + q_to_k_offset - block_info.window_size_left,
-                        Int32(0),
-                    )
-                    if const_expr(
-                        self.is_local and block_info.window_size_left is not None
-                    )
-                    else None
+                tile_k_valid_hi, tile_k_valid_lo = self._compute_tile_k_valid_bounds(
+                    m_block, seqlen, block_info
                 )
                 n_block_min, n_block_max = block_info.get_n_block_min_max(
                     seqlen, m_block
@@ -2258,40 +2329,25 @@ class ContiguousAttentionForwardKernel:
                                 valid_k_lo=tile_k_valid_lo,
                             )
 
-            sink_val = None
-            if const_expr(has_attention_sink_bias):
-                sink_val = cute.make_rmem_tensor(softmax.num_rows, Float32)
-                for r in cutlass.range_constexpr(softmax.num_rows):
-                    sink_val[r] = mAttentionSinkBias[head_idx]
-            if const_expr(self.math_phase == "statistics"):
-                row_inverse_sum = softmax.finalize()
-                if taccOcO_mn[0, 0][1] == 0:
-                    for r in cutlass.range_constexpr(softmax.num_rows):
-                        statistics_row = m_block * self.tile_m + taccOcO_mn[r, 0][0]
-                        if statistics_row < seqlen.seqlen_q:
-                            absolute_row = seqlen.offset_q + statistics_row
-                            aux_tensors[0][head_idx, absolute_row] = softmax.row_max[r]
-                            aux_tensors[1][head_idx, absolute_row] = row_inverse_sum[r]
-                            mLSE[absolute_row, head_idx] = softmax.row_sum[r]
-            else:
-                if const_expr(self.math_phase == "flash"):
-                    row_scale = softmax.finalize(sink_val=sink_val)
-                    softmax.rescale_O(acc_O, row_scale)
-                self.epilogue(
-                    acc_O,
-                    softmax.row_sum,
-                    mO,
-                    mLSE if const_expr(self.math_phase == "flash") else None,
-                    sO,
-                    seqlen,
-                    gmem_tiled_copy_O,
-                    None,
-                    tiled_mma_pv,
-                    tidx,
-                    m_block,
-                    head_idx,
-                    batch_idx,
-                )
+            self._finalize_and_epilogue(
+                acc_O,
+                softmax,
+                taccOcO_mn,
+                mO,
+                mLSE,
+                sO,
+                seqlen,
+                gmem_tiled_copy_O,
+                None,
+                tiled_mma_pv,
+                tidx,
+                m_block,
+                head_idx,
+                batch_idx,
+                mAttentionSinkBias,
+                has_attention_sink_bias,
+                aux_tensors,
+            )
 
             cute.arch.sync_threads()
             tile_scheduler.advance_to_next_work()
