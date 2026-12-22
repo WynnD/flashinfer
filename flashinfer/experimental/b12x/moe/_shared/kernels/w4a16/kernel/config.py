@@ -342,6 +342,234 @@ def _pack_modelopt_words(
     )
 
 
+def _w4a16_target_capability() -> tuple[int, int]:
+    """Return the active or offline-configured CUDA compute capability."""
+    from b12x._lib import compiler as _compiler
+
+    offline_ordinal = _compiler._OFFLINE_COMPILE_DEVICE_ORDINAL
+    if offline_ordinal is not None:
+        arch_key = _compiler._DEVICE_ARCH_KEYS.get(offline_ordinal)
+        if arch_key is not None:
+            return (int(arch_key[1][0]), int(arch_key[1][1]))
+    if torch.cuda.is_available():
+        try:
+            major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+            return (int(major), int(minor))
+        except AttributeError:
+            return (12, 0)
+    return (12, 0)
+
+
+def _e4m3_byte_ptx(
+    reg_in: str,
+    reg_out: str,
+    *,
+    normal_shift: int,
+    normal_bias: int,
+    subn_lo_a: int | None,
+    subn_lo_b: int | None,
+    subn_hi_a: int,
+    subn_hi_b: int,
+) -> str:
+    """Emit exact SM80+ PTX converting one E4M3FN byte in bits[7:0] to BF16/FP16."""
+    subn_block = (
+        f"prmt.b32 low, 0x{subn_lo_a:08x}, 0x{subn_lo_b:08x}, sel;\n"
+        "and.b32 low, low, 0xff;\n"
+        f"prmt.b32 high, 0x{subn_hi_a:08x}, 0x{subn_hi_b:08x}, sel;\n"
+        "and.b32 high, high, 0xff;\n"
+        "shl.b32 high, high, 8;\n"
+        "or.b32 subn, low, high;\n"
+        if subn_lo_a is not None and subn_lo_b is not None
+        else f"prmt.b32 high, 0x{subn_hi_a:08x}, 0x{subn_hi_b:08x}, sel;\n"
+        "and.b32 high, high, 0xff;\n"
+        "shl.b32 subn, high, 8;\n"
+    )
+    return (
+        f"and.b32 normal, {reg_in}, 0x7f;\n"
+        f"shl.b32 normal, normal, {normal_shift};\n"
+        f"add.u32 normal, normal, 0x{normal_bias:04x};\n"
+        f"and.b32 sel, {reg_in}, 7;\n"
+        + subn_block
+        + f"and.b32 exp_bits, {reg_in}, 0x78;\n"
+        "setp.ne.u32 p_norm, exp_bits, 0;\n"
+        f"selp.b32 {reg_out}, normal, subn, p_norm;\n"
+        f"and.b32 sign, {reg_in}, 0x80;\n"
+        "shl.b32 sign, sign, 8;\n"
+        f"or.b32 {reg_out}, {reg_out}, sign;\n"
+    )
+
+
+def _e4m3x4_sw_ptx(
+    *,
+    normal_shift: int,
+    normal_bias: int,
+    subn_lo_a: int | None,
+    subn_lo_b: int | None,
+    subn_hi_a: int,
+    subn_hi_b: int,
+) -> str:
+    body = [
+        "{",
+        "    .reg .pred p_norm;",
+        "    .reg .b32 b0, b1, b2, b3, r0, r1, r2, r3;",
+        "    .reg .b32 normal, sel, low, high, subn, exp_bits, sign;",
+        "    mov.b32 b0, $2;",
+        "    shr.u32 b1, $2, 8;",
+        "    shr.u32 b2, $2, 16;",
+        "    shr.u32 b3, $2, 24;",
+    ]
+    for i in range(4):
+        body.append(
+            _e4m3_byte_ptx(
+                f"b{i}",
+                f"r{i}",
+                normal_shift=normal_shift,
+                normal_bias=normal_bias,
+                subn_lo_a=subn_lo_a,
+                subn_lo_b=subn_lo_b,
+                subn_hi_a=subn_hi_a,
+                subn_hi_b=subn_hi_b,
+            )
+        )
+    body.extend(
+        [
+            "    shl.b32 r1, r1, 16;",
+            "    or.b32 $0, r0, r1;",
+            "    shl.b32 r3, r3, 16;",
+            "    or.b32 $1, r2, r3;",
+            "}",
+        ]
+    )
+    return "\n".join(body)
+
+
+_SW_E4M3X4_TO_BF16_PTX = _e4m3x4_sw_ptx(
+    normal_shift=4,
+    normal_bias=0x3C00,
+    subn_lo_a=0xC0800000,
+    subn_lo_b=0x60402000,
+    subn_hi_a=0x3B3B3B00,
+    subn_hi_b=0x3C3C3C3C,
+)
+_SW_E4M3X4_TO_BF16_LIFT119_PTX = _e4m3x4_sw_ptx(
+    normal_shift=4,
+    normal_bias=0x7780,
+    subn_lo_a=0x40008000,
+    subn_lo_b=0xE0C0A080,
+    subn_hi_a=0x77777600,
+    subn_hi_b=0x77777777,
+)
+_SW_E4M3X4_TO_FP16_PTX = _e4m3x4_sw_ptx(
+    normal_shift=7,
+    normal_bias=0x2000,
+    subn_lo_a=None,
+    subn_lo_b=None,
+    subn_hi_a=0x1E1C1800,
+    subn_hi_b=0x23222120,
+)
+
+
+@dsl_user_op
+def _sw_fp8x4_e4m3_to_bfloat2x2(packed: Uint32, *, loc=None, ip=None):
+    """Exact software E4M3FNx4 -> BF16x2x2 for targets without SM120 FP8-to-BF16 cvt."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        _SW_E4M3X4_TO_BF16_PTX,
+        "=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
+
+
+@dsl_user_op
+def _sw_fp8x4_e4m3_to_bfloat2x2_lifted_119(packed: Uint32, *, loc=None, ip=None):
+    """Exact software E4M3FNx4 -> BF16x2x2 scaled by 2**119 for native NVFP4 scales."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        _SW_E4M3X4_TO_BF16_LIFT119_PTX,
+        "=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
+
+
+@dsl_user_op
+def _sw_fp8x4_e4m3_to_half2x2(packed: Uint32, *, loc=None, ip=None):
+    """Exact software E4M3FNx4 -> FP16x2x2 for SM80/SM86 without hardware FP8 cvt."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        _SW_E4M3X4_TO_FP16_PTX,
+        "=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    lo = llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)
+    hi = llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)
+    return Uint32(lo), Uint32(hi)
+
+
+@dsl_user_op
+def _sw_dequant_native_fp4_word_fp16(packed: Uint32, *, loc=None, ip=None):
+    """Exact software E2M1x8 -> FP16x2x4 matching `_dequant_native_fp4_word(..., True)`."""
+    pairs = ((0, 16, "$0"), (4, 20, "$1"), (8, 24, "$2"), (12, 28, "$3"))
+    lines = ["{", "    .reg .b32 na, nb, ma, mb, sel, mag, sa, sb;"]
+    for lo_shift, hi_shift, out_reg in pairs:
+        lines.extend(
+            [
+                f"    shr.u32 na, $4, {lo_shift};"
+                if lo_shift
+                else "    mov.b32 na, $4;",
+                f"    shr.u32 nb, $4, {hi_shift};",
+                "    and.b32 ma, na, 7;",
+                "    and.b32 mb, nb, 7;",
+                "    shl.b32 ma, ma, 4;",
+                "    shl.b32 mb, mb, 12;",
+                "    or.b32 sel, ma, mb;",
+                "    prmt.b32 mag, 0x3e3c3800, 0x46444240, sel;",
+                "    and.b32 sa, na, 8;",
+                "    and.b32 sb, nb, 8;",
+                "    shl.b32 sa, sa, 12;",
+                "    shl.b32 sb, sb, 28;",
+                "    or.b32 mag, mag, sa;",
+                f"    or.b32 {out_reg}, mag, sb;",
+            ]
+        )
+    lines.append("}")
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [packed.ir_value(loc=loc, ip=ip)],
+        "\n".join(lines),
+        "=r,=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
 @dsl_user_op
 def _dequant_native_fp4_word(
     packed: Uint32,

@@ -2702,6 +2702,16 @@ def _sm121_w4a8_mx_packed_m32_default_config(
     return candidate
 
 
+def _multi_prefers_w4a16(query: MoeDecodeQuery, device: DeviceIdentity | None) -> bool:
+    """Route multi-recipe NVFP4/MXFP4 queries to W4A16 on pre-SM120 targets."""
+    return (
+        query.quant_mode == "multi"
+        and "w4a16" in query.quant_modes
+        and device is not None
+        and device.compute_capability[0] < 12
+    )
+
+
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
@@ -2712,12 +2722,15 @@ def _default_config(
     )
 
     if query.quant_mode == "multi":
-        non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")
-        if len(non_a16) != 1:
-            raise ValueError(
-                "multi-recipe MoE requires an explicit default recipe route"
-            )
-        query = replace(query, quant_mode=non_a16[0])
+        if _multi_prefers_w4a16(query, device):
+            query = replace(query, quant_mode="w4a16")
+        else:
+            non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")
+            if len(non_a16) != 1:
+                raise ValueError(
+                    "multi-recipe MoE requires an explicit default recipe route"
+                )
+            query = replace(query, quant_mode=non_a16[0])
     config = _heuristic_moe_decode_config(query, device)
     if config.backend == "w4a16":
         pinned_occ = _w4a16_small_m_occupancy_pinned(query)
@@ -3113,11 +3126,15 @@ def _launch_parameter_space(query, device):
 
 def _tuning_parameters(query, device):
     launch_query = query
+    multi_w4a16_only = _multi_prefers_w4a16(query, device)
     if query.quant_mode == "multi":
-        non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")
-        if len(non_a16) != 1:
-            raise ValueError("multi-recipe MoE requires one non-W4A16 recipe")
-        launch_query = replace(query, quant_mode=non_a16[0])
+        if multi_w4a16_only:
+            launch_query = replace(query, quant_mode="w4a16")
+        else:
+            non_a16 = tuple(mode for mode in query.quant_modes if mode != "w4a16")
+            if len(non_a16) != 1:
+                raise ValueError("multi-recipe MoE requires one non-W4A16 recipe")
+            launch_query = replace(query, quant_mode=non_a16[0])
     space = _launch_parameter_space(launch_query, device)
     if not isinstance(space, ParameterSpace):
         space = ParameterSpace.create(TUNING.knobs, values=space)
@@ -3265,6 +3282,8 @@ def _tuning_parameters(query, device):
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     extra_values = dict(w4a16_values)
+    if multi_w4a16_only:
+        extra_values["backend"] = ("w4a16",)
     from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
     if not query.csf_inline_scales:
