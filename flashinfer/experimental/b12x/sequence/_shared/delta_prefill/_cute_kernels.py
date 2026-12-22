@@ -25,7 +25,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from b12x._lib.compiler import KernelCompileSpec
+from b12x._lib.compiler import KernelCompileSpec, current_compile_arch_key
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.intrinsics.atomics import (
@@ -49,6 +49,19 @@ from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
+
+
+def _delta_prefill_supports_tma_and_stmatrix(
+    device_ordinal: int | None = None,
+) -> bool:
+    """Return True when the target device or offline compile target has major >= 9."""
+    arch_key = current_compile_arch_key(device_ordinal)
+    if arch_key is None or len(arch_key) < 2:
+        return False
+    cap = arch_key[1]
+    return isinstance(cap, (tuple, list)) and len(cap) == 2 and int(cap[0]) >= 9
+
+
 from b12x._lib.program_cache import register_program_cache
 
 from ..tensors import canonical_device
@@ -230,20 +243,149 @@ def _st_release_gpu_i32(gmem_addr: Int64, value: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _cp_async_mbarrier_arrive_noinc(mbar_addr: Int32, *, loc=None, ip=None):
+def _cp_async_mbarrier_arrive_noinc(
+    mbar_addr: Int32,
+    *,
+    use_shared_cta: bool | None = None,
+    loc=None,
+    ip=None,
+):
     """Arrive on ``mbar`` once every prior cp.async of this thread has landed.
 
     The arrival is one of the barrier's expected arrivals (``.noinc``), so the
     barrier must be initialized with a count that includes it.
     """
+    shared_cta = (
+        _delta_prefill_supports_tma_and_stmatrix()
+        if use_shared_cta is None
+        else bool(use_shared_cta)
+    )
+    ptx = (
+        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];"
+        if shared_cta
+        else "cp.async.mbarrier.arrive.noinc.shared.b64 [$0];"
+    )
     llvm.inline_asm(
         None,
         [Int32(mbar_addr).ir_value(loc=loc, ip=ip)],
-        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
+        ptx,
         "r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_commit_group(*, loc=None, ip=None):
+    """Commit prior cp.async transfers of this thread into an async group."""
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.commit_group;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    """Commit and wait for all prior cp.async transfers of this thread."""
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.commit_group; cp.async.wait_all;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mbarrier_init_sm80(mbar_addr: Int32, count: Int32, *, loc=None, ip=None):
+    """SM8x-compatible mbarrier.init.shared.b64."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(mbar_addr).ir_value(loc=loc, ip=ip),
+            Int32(count).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.init.shared.b64 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mbarrier_arrive_sm80(mbar_addr: Int32, *, loc=None, ip=None):
+    """SM8x-compatible mbarrier.arrive.shared.b64."""
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_addr).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 state; mbarrier.arrive.shared.b64 state, [$0]; }",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mbarrier_test_wait_sm80(
+    mbar_addr: Int32, phase: Int32, *, loc=None, ip=None
+) -> Int32:
+    """SM8x-compatible mbarrier.test_wait.parity.shared.b64 returning 1 when complete."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            Int32(mbar_addr).ir_value(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [$1], $2; selp.s32 $0, 1, 0, p; }",
+        "=r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
+def _st_shared_bf16(smem_addr: Int32, value: BFloat16, *, loc=None, ip=None):
+    """Store one bfloat16 scalar to shared memory."""
+    bits = llvm.bitcast(
+        T.i16(), BFloat16(value).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            bits,
+        ],
+        "st.shared.b16 [$0], $1;",
+        "r,h",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -1213,9 +1355,15 @@ class _RecurrenceKernel:
         ring_qkv: bool = False,
         ring_out: bool = False,
         linear_workspace: bool = False,
+        use_tma_and_stmatrix: bool | None = None,
     ) -> None:
         self.ring_qkv = bool(ring_qkv)
         self.ring_out = bool(ring_out)
+        self.use_tma_and_stmatrix = (
+            _delta_prefill_supports_tma_and_stmatrix()
+            if use_tma_and_stmatrix is None
+            else bool(use_tma_and_stmatrix)
+        )
         self.heads = int(heads)
         self.tiles_capacity = int(tiles_capacity)
         self.window_tiles = int(window_tiles)
@@ -1429,20 +1577,38 @@ class _RecurrenceKernel:
                 + (col8 & Int32(1)) * Int32(16)
             )
             _cp_async_16_zfill(dst, _pointer_address(v, element), src_bytes)
-        _cp_async_mbarrier_arrive_noinc(full_bar_u32)
-        if lane == Int32(0):
-            cute.arch.fence_acq_rel_cta()
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                full_bar_ptr, Int32(REC.HEAD_BYTES - self.record_skip)
-            )
-            # Orders the async-proxy copy after the acquire of the ready flag.
-            cute.arch.fence_proxy("async.global")
-            cp_async_bulk_g2s_mbar(
-                stage_addr,
-                _pointer_address(ws, record_base + Int64(self.record_skip)),
-                Int32(REC.HEAD_BYTES - self.record_skip),
-                full_bar_u32,
-            )
+        _cp_async_mbarrier_arrive_noinc(
+            full_bar_u32, use_shared_cta=self.use_tma_and_stmatrix
+        )
+        if cutlass.const_expr(self.use_tma_and_stmatrix):
+            if lane == Int32(0):
+                cute.arch.fence_acq_rel_cta()
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    full_bar_ptr, Int32(REC.HEAD_BYTES - self.record_skip)
+                )
+                # Orders the async-proxy copy after the acquire of the ready flag.
+                cute.arch.fence_proxy("async.global")
+                cp_async_bulk_g2s_mbar(
+                    stage_addr,
+                    _pointer_address(ws, record_base + Int64(self.record_skip)),
+                    Int32(REC.HEAD_BYTES - self.record_skip),
+                    full_bar_u32,
+                )
+        else:
+            ws_chunks = (REC.HEAD_BYTES - self.record_skip) // 16
+            ws_base_ptr = _pointer_address(ws, record_base + Int64(self.record_skip))
+            for item in cutlass.range_constexpr((ws_chunks + 31) // 32):
+                ci = lane + Int32(item * 32)
+                if ci < Int32(ws_chunks):
+                    _cp_async_16_zfill(
+                        stage_addr + ci * Int32(16),
+                        ws_base_ptr + (ci * Int32(16)).to(Int64),
+                        Int32(16),
+                    )
+            _cp_async_wait_all()
+            cute.arch.sync_warp()
+            if lane == Int32(0):
+                _mbarrier_arrive_sm80(full_bar_u32)
 
     @cute.jit
     def _group_reduce(
@@ -1616,11 +1782,24 @@ class _RecurrenceKernel:
             finished_addr = shared_ptr_to_u32(finished_count.iterator)
             if thread == Int32(0):
                 finished_count[Int32(0)] = Int32(0)
-        if thread == Int32(0):
-            for stage_index in cutlass.range_constexpr(self.stages):
-                cute.arch.mbarrier_init(full_bar + stage_index, Int32(33))
-                cute.arch.mbarrier_init(empty_bar + stage_index, Int32(self.mma_warps))
-        cute.arch.mbarrier_init_fence()
+        if cutlass.const_expr(self.use_tma_and_stmatrix):
+            if thread == Int32(0):
+                for stage_index in cutlass.range_constexpr(self.stages):
+                    cute.arch.mbarrier_init(full_bar + stage_index, Int32(33))
+                    cute.arch.mbarrier_init(
+                        empty_bar + stage_index, Int32(self.mma_warps)
+                    )
+            cute.arch.mbarrier_init_fence()
+        else:
+            if thread == Int32(0):
+                for stage_index in cutlass.range_constexpr(self.stages):
+                    _mbarrier_init_sm80(
+                        shared_ptr_to_u32(full_bar + stage_index), Int32(33)
+                    )
+                    _mbarrier_init_sm80(
+                        shared_ptr_to_u32(empty_bar + stage_index),
+                        Int32(self.mma_warps),
+                    )
         if rank >= Int32(0):
             entry = thread
             while entry < Int32(self.band_tiles + 1):
@@ -1709,7 +1888,13 @@ class _RecurrenceKernel:
                     stage = count % Int32(self.stages)
                     ring_index = ring_base + s_band[step]
                     if lane == Int32(0):
-                        cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
+                            cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
+                        else:
+                            while _mbarrier_test_wait_sm80(
+                                shared_ptr_to_u32(empty_bar + stage), prod_phase
+                            ) == Int32(0):
+                                pass
                     if lane == Int32(0):
                         flag = _pointer_address(
                             ready,
@@ -1745,9 +1930,16 @@ class _RecurrenceKernel:
                                 Uint32(0x40000000),
                             )
                         cute.arch.sync_warp()
-                        cute.arch.mbarrier_arrive(full_bar + stage)
-                        if lane == Int32(0):
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
                             cute.arch.mbarrier_arrive(full_bar + stage)
+                            if lane == Int32(0):
+                                cute.arch.mbarrier_arrive(full_bar + stage)
+                        else:
+                            _mbarrier_arrive_sm80(shared_ptr_to_u32(full_bar + stage))
+                            if lane == Int32(0):
+                                _mbarrier_arrive_sm80(
+                                    shared_ptr_to_u32(full_bar + stage)
+                                )
                     else:
                         self._issue_tile(
                             ws,
@@ -1873,7 +2065,13 @@ class _RecurrenceKernel:
                         stage = count % Int32(self.stages)
                         token_base = start + local * Int32(_CHUNK)
                         rows_live = cutlass.min(Int32(_CHUNK), end - token_base)
-                        cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
+                            cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
+                        else:
+                            while _mbarrier_test_wait_sm80(
+                                shared_ptr_to_u32(full_bar + stage), cons_phase
+                            ) == Int32(0):
+                                pass
                         stage_addr = stage_base + stage * Int32(stage_bytes)
                         qt_addr = stage_addr + Int32(REC.Q_TILDE - self.record_skip)
                         kt_addr = stage_addr + Int32(REC.K_TILDE - self.record_skip)
@@ -2127,23 +2325,85 @@ class _RecurrenceKernel:
                                     self._group_reduce(out, red_c, group, kq, lane)
                                 if group_lead:
                                     # Phase A has consumed this group's V tile; reuse it for output.
-                                    output_tile_addr = (
-                                        v_addr
-                                        + group * Int32(512)
-                                        + v_tok * Int32(32)
-                                        + (matrix >> Int32(1)) * Int32(16)
-                                    )
-                                    if cutlass.const_expr(not self.is_gdn):
-                                        output_tile_addr = out_addr + (
-                                            v_tok * Int32(vd) + v_col
-                                        ) * Int32(2)
-                                    _stmatrix_x4_trans(
-                                        output_tile_addr,
-                                        pack_f32x2_to_bfloat2(out[0, 0], out[0, 1]),
-                                        pack_f32x2_to_bfloat2(out[1, 0], out[1, 1]),
-                                        pack_f32x2_to_bfloat2(out[0, 2], out[0, 3]),
-                                        pack_f32x2_to_bfloat2(out[1, 2], out[1, 3]),
-                                    )
+                                    if cutlass.const_expr(self.use_tma_and_stmatrix):
+                                        output_tile_addr = (
+                                            v_addr
+                                            + group * Int32(512)
+                                            + v_tok * Int32(32)
+                                            + (matrix >> Int32(1)) * Int32(16)
+                                        )
+                                        if cutlass.const_expr(not self.is_gdn):
+                                            output_tile_addr = out_addr + (
+                                                v_tok * Int32(vd) + v_col
+                                            ) * Int32(2)
+                                        _stmatrix_x4_trans(
+                                            output_tile_addr,
+                                            pack_f32x2_to_bfloat2(out[0, 0], out[0, 1]),
+                                            pack_f32x2_to_bfloat2(out[1, 0], out[1, 1]),
+                                            pack_f32x2_to_bfloat2(out[0, 2], out[0, 3]),
+                                            pack_f32x2_to_bfloat2(out[1, 2], out[1, 3]),
+                                        )
+                                    else:
+                                        sm80_row_stride = (
+                                            Int32(32)
+                                            if cutlass.const_expr(self.is_gdn)
+                                            else Int32(vd * 2)
+                                        )
+                                        sm80_base = (
+                                            v_addr + group * Int32(512)
+                                            if cutlass.const_expr(self.is_gdn)
+                                            else out_addr + group * Int32(32)
+                                        )
+                                        pair_r = (lane & Int32(3)) * Int32(2)
+                                        col_g = lane >> Int32(2)
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + pair_r * sm80_row_stride
+                                            + col_g * Int32(2),
+                                            BFloat16(out[0, 0]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + (pair_r + Int32(1)) * sm80_row_stride
+                                            + col_g * Int32(2),
+                                            BFloat16(out[0, 1]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + pair_r * sm80_row_stride
+                                            + (col_g + Int32(8)) * Int32(2),
+                                            BFloat16(out[0, 2]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + (pair_r + Int32(1)) * sm80_row_stride
+                                            + (col_g + Int32(8)) * Int32(2),
+                                            BFloat16(out[0, 3]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + (pair_r + Int32(8)) * sm80_row_stride
+                                            + col_g * Int32(2),
+                                            BFloat16(out[1, 0]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + (pair_r + Int32(9)) * sm80_row_stride
+                                            + col_g * Int32(2),
+                                            BFloat16(out[1, 1]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + (pair_r + Int32(8)) * sm80_row_stride
+                                            + (col_g + Int32(8)) * Int32(2),
+                                            BFloat16(out[1, 2]),
+                                        )
+                                        _st_shared_bf16(
+                                            sm80_base
+                                            + (pair_r + Int32(9)) * sm80_row_stride
+                                            + (col_g + Int32(8)) * Int32(2),
+                                            BFloat16(out[1, 3]),
+                                        )
                                     cute.arch.sync_warp()
                                     store_row = lane >> Int32(1)
                                     store_chunk = group * Int32(2) + (lane & Int32(1))
@@ -2355,10 +2615,17 @@ class _RecurrenceKernel:
                                 zero_announced = cutlass.Boolean(True)
                         # Every read of this stage is done: fence generic SMEM reads
                         # against async cp.async.bulk refills before releasing to the producer.
-                        cute.arch.fence_view_async_shared()
-                        cute.arch.sync_warp()
-                        if lane == Int32(0):
-                            cute.arch.mbarrier_arrive(empty_bar + stage)
+                        if cutlass.const_expr(self.use_tma_and_stmatrix):
+                            cute.arch.fence_view_async_shared()
+                            cute.arch.sync_warp()
+                            if lane == Int32(0):
+                                cute.arch.mbarrier_arrive(empty_bar + stage)
+                        else:
+                            cute.arch.sync_warp()
+                            if lane == Int32(0):
+                                _mbarrier_arrive_sm80(
+                                    shared_ptr_to_u32(empty_bar + stage)
+                                )
                         if stage == Int32(self.stages - 1):
                             cons_phase = cons_phase ^ Int32(1)
                         count += Int32(1)
@@ -2444,6 +2711,9 @@ class _RecurrenceKernel:
 def _recurrence_key(binding: Binding) -> tuple[object, ...]:
     caps = binding._state.caps
     plan = binding._state
+    use_tma_and_stmatrix = _delta_prefill_supports_tma_and_stmatrix(
+        binding.output.device.index
+    )
     key = (
         "recurrence",
         binding.output.device.index,
@@ -2463,6 +2733,8 @@ def _recurrence_key(binding: Binding) -> tuple[object, ...]:
         key = (*key, "scalar_gate")
     if getattr(plan, "linear_workspace", False):
         key = (*key, "linear_workspace")
+    if not use_tma_and_stmatrix:
+        key = (*key, "sm8x")
     return (
         (*key, "max_sequence_tiles", plan.max_sequence_tiles)
         if plan.max_sequence_tiles
@@ -2507,6 +2779,9 @@ def _compile_recurrence(
         return key, cached
     caps = binding._state.caps
     index_type = _numeric_type(binding.initial_state_indices.dtype)
+    use_tma_and_stmatrix = _delta_prefill_supports_tma_and_stmatrix(
+        binding.output.device.index
+    )
     kernel = _RecurrenceKernel(
         heads=caps.heads,
         tiles_capacity=caps.tiles_capacity,
@@ -2524,6 +2799,7 @@ def _compile_recurrence(
         ring_qkv=ring_qkv,
         ring_out=ring_out,
         linear_workspace=linear_workspace,
+        use_tma_and_stmatrix=use_tma_and_stmatrix,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
     raw = b12x_compile(

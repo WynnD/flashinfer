@@ -106,6 +106,30 @@ def _bf16_lookup_kernel(
 
 
 @triton.jit
+def _e4m3fn_u8_to_f32(raw_u8):
+    """Exact IEEE FP8 E4M3FN byte -> FP32 decode without hardware FP8 PTX (SM80/SM86)."""
+    u = raw_u8.to(tl.uint32)
+    sign = (u & 0x80) << 24
+    exp = (u >> 3) & 0x0F
+    mant = u & 0x07
+    is_zero = (exp == 0) & (mant == 0)
+    is_sub = (exp == 0) & (mant != 0)
+    is_nan = (exp == 15) & (mant == 7)
+    norm_bits = sign | ((exp + 120) << 23) | (mant << 20)
+    norm_f = norm_bits.to(tl.float32, bitcast=True)
+    # Subnormal value is (-1)^sign * (mant / 8) * 2^-6 = mant * 2^-9.
+    sub_mag = mant.to(tl.float32) * (1.0 / 512.0)
+    sub_f = tl.where(sign != 0, -sub_mag, sub_mag)
+    zero_f = sign.to(tl.float32, bitcast=True)
+    nan_f = (sign | 0x7FC00000).to(tl.float32, bitcast=True)
+    return tl.where(
+        is_nan,
+        nan_f,
+        tl.where(is_zero, zero_f, tl.where(is_sub, sub_f, norm_f)),
+    )
+
+
+@triton.jit
 def _fp8_lookup_kernel(
     weight_ptr,
     weight_scale_ptr,
@@ -121,6 +145,7 @@ def _fp8_lookup_kernel(
     SHARD_END: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPACT_ROWS: tl.constexpr = False,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -146,11 +171,19 @@ def _fp8_lookup_kernel(
     if COMPACT_ROWS:
         local_row = id_offset
     row_base = local_row * tl.full((), HEAD_DIM, tl.int64)
-    quantized = tl.load(
-        weight_ptr + row_base + columns.to(tl.int64),
-        mask=local & column_mask,
-        other=0.0,
-    ).to(tl.float32)
+    if SOFTWARE_FP8:
+        raw_q = tl.load(
+            weight_ptr + row_base + columns.to(tl.int64),
+            mask=local & column_mask,
+            other=0,
+        )
+        quantized = _e4m3fn_u8_to_f32(raw_q)
+    else:
+        quantized = tl.load(
+            weight_ptr + row_base + columns.to(tl.int64),
+            mask=local & column_mask,
+            other=0.0,
+        ).to(tl.float32)
     scale = tl.load(weight_scale_ptr).to(tl.float32)
     dequantized = (quantized * scale).to(tl.bfloat16)
     out_offset = (
@@ -182,6 +215,7 @@ def _nvfp4_lookup_kernel(
     SHARD_END: tl.constexpr,
     BLOCK_D: tl.constexpr,
     COMPACT_ROWS: tl.constexpr = False,
+    SOFTWARE_FP8: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -246,11 +280,19 @@ def _nvfp4_lookup_kernel(
 
     scale_cols = HEAD_DIM // 16
     scale_row_base = local_row * tl.full((), scale_cols, tl.int64)
-    block_scale = tl.load(
-        weight_scale_ptr + scale_row_base + (columns // 16).to(tl.int64),
-        mask=local & column_mask,
-        other=0.0,
-    ).to(tl.float32)
+    if SOFTWARE_FP8:
+        raw_scale = tl.load(
+            weight_scale_ptr + scale_row_base + (columns // 16).to(tl.int64),
+            mask=local & column_mask,
+            other=0,
+        )
+        block_scale = _e4m3fn_u8_to_f32(raw_scale)
+    else:
+        block_scale = tl.load(
+            weight_scale_ptr + scale_row_base + (columns // 16).to(tl.int64),
+            mask=local & column_mask,
+            other=0.0,
+        ).to(tl.float32)
     global_scale = tl.load(weight_scale_2_ptr).to(tl.float32)
     dequantized = (quantized * block_scale * global_scale).to(tl.bfloat16)
     out_offset = (

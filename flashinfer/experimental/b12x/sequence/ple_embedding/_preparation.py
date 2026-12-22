@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields
 import torch
 
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.compiler import current_compile_arch_key
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
@@ -58,10 +59,32 @@ def _hash_query(query):
     )
 
 
-def _lookup_constants(query):
+def _ple_uses_software_fp8(ordinal: int | None) -> bool:
+    """Return True when the target device lacks hardware FP8 E4M3FN (< (8, 9))."""
+    arch_key = current_compile_arch_key(ordinal)
+    if arch_key is None or len(arch_key) < 2:
+        return False
+    cap = arch_key[1]
+    return (
+        isinstance(cap, (tuple, list))
+        and len(cap) == 2
+        and (int(cap[0]), int(cap[1])) < (8, 9)
+    )
+
+
+def _resolve_software_fp8(device) -> bool:
+    """Resolve software FP8 selection from a DetectedDevice's identity or ordinal."""
+    identity = getattr(device, "identity", None)
+    cap = getattr(identity, "compute_capability", None)
+    if isinstance(cap, (tuple, list)) and len(cap) == 2:
+        return (int(cap[0]), int(cap[1])) < (8, 9)
+    return _ple_uses_software_fp8(getattr(device, "ordinal", None))
+
+
+def _lookup_constants(query, *, software_fp8: bool = False):
     sizes, offsets, _, padded = query.geometry
     shard_size = padded // query.tp_size
-    return (
+    base = (
         query.max_tokens,
         query.head_count,
         query.head_dim,
@@ -72,10 +95,15 @@ def _lookup_constants(query):
         128,
         query.table_memory == "io_uring",
     )
+    if query.quant_mode == "bf16":
+        return base
+    return (*base, bool(software_fp8))
 
 
 @program_cache(scope="preparation")
-def compile_embedding(query_payload, config_payload, ordinal):
+def compile_embedding(
+    query_payload, config_payload, ordinal, *, software_fp8: bool | None = None
+):
     from . import _kernels as kernels
 
     query = PleEmbeddingQuery(**dict(query_payload))
@@ -86,14 +114,18 @@ def compile_embedding(query_payload, config_payload, ordinal):
     hash_programs = compile_hash(
         HASH_TUNING.encode_query(hash_query), {"backend": "triton"}, ordinal
     )
+    sw_fp8 = (
+        _ple_uses_software_fp8(ordinal) if software_fp8 is None else bool(software_fp8)
+    )
+    fp8_dtype = torch.uint8 if sw_fp8 else torch.float8_e4m3fn
     weight_dtype = {
         "bf16": torch.bfloat16,
-        "fp8_e4m3_per_tensor": torch.float8_e4m3fn,
+        "fp8_e4m3_per_tensor": fp8_dtype,
         "nvfp4_group16": torch.uint8,
     }[query.quant_mode]
     dtypes = (
         weight_dtype,
-        torch.float8_e4m3fn if query.quant_mode == "nvfp4_group16" else torch.bfloat16,
+        fp8_dtype if query.quant_mode == "nvfp4_group16" else torch.bfloat16,
         torch.float32,
         torch.bfloat16,
     )
@@ -121,7 +153,7 @@ def compile_embedding(query_payload, config_payload, ordinal):
     with torch.cuda.device(ordinal):
         lookup = kernel.warmup(
             *operands,
-            *_lookup_constants(query),
+            *_lookup_constants(query, software_fp8=sw_fp8),
             grid=(query.max_tokens, query.head_count, (query.head_dim + 127) // 128),
             num_warps=4,
         )
@@ -142,6 +174,7 @@ class _EmbeddingState:
     lookup_constants: tuple
     grid_tail: tuple[int, int]
     disk_gather: object
+    software_fp8: bool = False
 
     def _check_lookup(self, weight, weight_scale, weight_scale_2, out):
         values = (weight, weight_scale, weight_scale_2, out)
@@ -186,9 +219,11 @@ class _EmbeddingState:
         if q.quant_mode == "bf16":
             operands = (weight, ids, num_tokens, out)
         elif q.quant_mode == "fp8_e4m3_per_tensor":
-            operands = (weight, weight_scale, ids, num_tokens, out)
+            w_op = weight.view(torch.uint8) if self.software_fp8 else weight
+            operands = (w_op, weight_scale, ids, num_tokens, out)
         else:
-            operands = (weight, weight_scale, weight_scale_2, ids, num_tokens, out)
+            s_op = weight_scale.view(torch.uint8) if self.software_fp8 else weight_scale
+            operands = (weight, s_op, weight_scale_2, ids, num_tokens, out)
         with torch.cuda.device(self.layout.caps.device):
             self.lookup[(token_count, *self.grid_tail)](
                 *operands, *self.lookup_constants
@@ -303,12 +338,14 @@ def make_plan(
     )
 
     def compile_jobs(config, device):
+        sw_fp8 = _resolve_software_fp8(device)
         return (
             CompileJob.create(
                 "b12x.sequence.ple_embedding._preparation:compile_embedding",
                 TUNING.encode_query(query),
                 config.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
+                software_fp8=sw_fp8,
             ),
         )
 
@@ -318,8 +355,12 @@ def make_plan(
         )
 
     def materialize(selection, device):
+        sw_fp8 = _resolve_software_fp8(device)
         hash_programs, lookup, gather = compile_embedding(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
+            TUNING.encode_query(query),
+            selection.config.to_dict(),
+            device.ordinal,
+            software_fp8=sw_fp8,
         )
         load_programs((hash_programs, lookup, gather))
         hash_state = _HashState(
@@ -333,9 +374,10 @@ def make_plan(
             layout,
             hash_state,
             lookup,
-            _lookup_constants(query),
+            _lookup_constants(query, software_fp8=sw_fp8),
             (query.head_count, (query.head_dim + 127) // 128),
             gather,
+            software_fp8=sw_fp8,
         )
 
     return Plan(

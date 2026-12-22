@@ -51,6 +51,7 @@ META = OpMeta(
         "staging_memory",
     ),
     dtypes=("bf16", "fp32", "int32", "int64"),
+    archs=("sm80", "sm86", "sm89", "sm120a", "sm121a"),
     recipes=("scalar_gdn",),
     provenance=Provenance(
         repo="https://github.com/lukealonso/b12x",
