@@ -20,7 +20,7 @@ from typing import Type
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from b12x._lib.utils.pdl import supports_pdl
+from b12x._lib.intrinsics.arch import supports_pdl
 import torch
 from cutlass._mlir.dialects import llvm
 

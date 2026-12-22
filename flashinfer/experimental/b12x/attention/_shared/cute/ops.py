@@ -3,7 +3,7 @@ from typing import Callable, Optional
 
 import cutlass
 import cutlass.cute as cute
-from b12x._lib.utils.pdl import target_sm_version
+from b12x._lib.intrinsics.arch import supports_fmax3, target_sm_version
 
 from cutlass import Float32, const_expr
 from cutlass._mlir.dialects import nvvm
@@ -72,15 +72,6 @@ def _nvvm_fmax_takes_result_type() -> bool:
 _NVVM_FMAX_RESULT_TYPE = _nvvm_fmax_takes_result_type()
 
 
-def _supports_fmax3() -> bool:
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key()
-    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
-        return arch_key[1][0] >= 10
-    return True
-
-
 @dsl_user_op
 def fmax(
     a: float | Float32,
@@ -90,7 +81,7 @@ def fmax(
     loc=None,
     ip=None,
 ) -> Float32:
-    if c is not None and not _supports_fmax3():
+    if c is not None and not supports_fmax3():
         ab = fmax(a, b, loc=loc, ip=ip)
         return fmax(ab, c, loc=loc, ip=ip)
     args = (

@@ -28,6 +28,8 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.intrinsics.arch import supports_v8_global_load
+
 
 # =============================================================================
 # PTX Intrinsics - Cluster Operations
@@ -549,22 +551,12 @@ def ld_global_nc_evict_v4_u32(
     )
 
 
-def _supports_v8_global_load() -> bool:
-    """Return whether the active compile target supports SM100+ 256-bit v8 global loads."""
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key()
-    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
-        return arch_key[1][0] >= 10
-    return True
-
-
 @dsl_user_op
 def ld_global_nc_evict_v8_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
     """Load 256 bits from global memory via non-coherent cache with evict-first hint."""
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         lo = ld_global_nc_evict_v4_u32(base_ptr, loc=loc, ip=ip)
         hi = ld_global_nc_evict_v4_u32(base_ptr + Int64(16), loc=loc, ip=ip)
         return (*lo, *hi)
@@ -726,7 +718,7 @@ def ld_global_evict_v8_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
     """Load 256 bits from coherent global memory with evict-first hint."""
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         lo = ld_global_evict_v4_u32(base_ptr, loc=loc, ip=ip)
         hi = ld_global_evict_v4_u32(base_ptr + Int64(16), loc=loc, ip=ip)
         return (*lo, *hi)
@@ -2054,7 +2046,7 @@ def ld_global_nc_noalloc_evict_first_v8_b32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
     """Load 256 bits via the read-only path with L1::no_allocate and L2::evict_first."""
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         res_lo = llvm.inline_asm(
             llvm.StructType.get_literal([T.i32()] * 4),
             [Int64(base_ptr).ir_value(loc=loc, ip=ip)],

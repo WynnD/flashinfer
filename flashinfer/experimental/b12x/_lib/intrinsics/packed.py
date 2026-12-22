@@ -23,6 +23,8 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.intrinsics.arch import fp8_bf16_cvt_tier, supports_bf16x2_alu
+
 
 # =============================================================================
 # Half2 SIMD Intrinsics
@@ -172,22 +174,12 @@ def half2_to_float2_scaled(
 # =============================================================================
 
 
-def _supports_sm90_bf16x2_alu() -> bool:
-    """Return whether the active compile target supports SM90+ packed bf16x2 ALU instructions."""
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key()
-    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
-        return arch_key[1][0] >= 9
-    return True
-
-
 @dsl_user_op
 def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Multiply two BFloat2 values element-wise: (a.x*b.x, a.y*b.y)."""
     ptx = (
         "mul.bf16x2 $0, $1, $2;"
-        if _supports_sm90_bf16x2_alu()
+        if supports_bf16x2_alu()
         else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            mul.rn.f32 r0, fa0, fb0;\n            mul.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
     )
     return Uint32(
@@ -370,7 +362,7 @@ def bfloat2_add(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two BFloat2 values element-wise: (a.x+b.x, a.y+b.y)."""
     ptx = (
         "add.bf16x2 $0, $1, $2;"
-        if _supports_sm90_bf16x2_alu()
+        if supports_bf16x2_alu()
         else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            add.rn.f32 r0, fa0, fb0;\n            add.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
     )
     return Uint32(
@@ -549,20 +541,6 @@ def mxfp8_pair_to_bf16x2_sm120(
     )
 
 
-def _fp8_bf16_cvt_tier() -> str:
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key()
-    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
-        major, minor = arch_key[1]
-        if major >= 12:
-            return "sm120"
-        if (major, minor) >= (8, 9):
-            return "sm89"
-        return "sw"
-    return "sm120"
-
-
 _SW_FP8X4_TO_BF16X2X2_PTX = """
 {
     .reg .u32 b0, b1, b2, b3, s0, s1, s2, s3, em0, em1, em2, em3;
@@ -630,7 +608,7 @@ def fp8x4_e4m3_to_bfloat2x2_native_sm120(
     packed: Uint32, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32]:
     """Widen four packed E4M3 values to two BF16x2 registers (SM120a native, SM89+ f16x2, or SM80/SM86 software PTX)."""
-    tier = _fp8_bf16_cvt_tier()
+    tier = fp8_bf16_cvt_tier()
     if tier == "sm89":
         return fp8x4_e4m3_to_bfloat2x2_via_f16(packed, loc=loc, ip=ip)
     ptx = (
@@ -1165,7 +1143,7 @@ def bfloat2_hmax2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """BFloat16x2 max - element-wise max of 2 bf16 pairs."""
     ptx = (
         "max.bf16x2 $0, $1, $2;"
-        if _supports_sm90_bf16x2_alu()
+        if supports_bf16x2_alu()
         else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            max.f32 r0, fa0, fb0;\n            max.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
     )
     return Uint32(

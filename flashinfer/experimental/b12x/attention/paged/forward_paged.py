@@ -14,7 +14,7 @@ from typing import Type
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from b12x._lib.utils.pdl import supports_pdl
+from b12x._lib.intrinsics.arch import supports_pdl
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.core import make_swizzle
 from cutlass.cute.nvgpu import cpasync, warpgroup
@@ -10430,8 +10430,9 @@ class PagedFp8ExtendRawForwardKernel:
         math_warp_active = (
             warp_q_idx < Int32(3) if const_expr(self.use_q64_laguna_verifier) else True
         )
-        if const_expr(self.use_q64_laguna_verifier and supports_pdl()):
-            cute.arch.griddepcontrol_wait()
+        if const_expr(self.use_q64_laguna_verifier):
+            if const_expr(supports_pdl()):
+                cute.arch.griddepcontrol_wait()
             # Each verifier request owns a fixed split grid.  Derive the
             # useful split count and balanced chunk directly from the live
             # device cache length so replay needs no scheduler launch or

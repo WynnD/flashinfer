@@ -31,7 +31,6 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     ld_global_nc_v4_u32_pure,
     ld_global_v2_u32,
-    _supports_v8_global_load,
     ld_global_v4_u32,
     shared_ptr_to_u32,
     st_shared_v4_u32,
@@ -39,6 +38,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+from b12x._lib.intrinsics.arch import supports_v8_global_load
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -66,7 +66,7 @@ def _flat(pointer: cute.Pointer):
 
 @dsl_user_op
 def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         lo = ld_global_v4_u32(ptr, loc=loc, ip=ip)
         hi = ld_global_v4_u32(ptr + Int64(16), loc=loc, ip=ip)
         return (*lo, *hi)
@@ -88,7 +88,7 @@ def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         lo = ld_global_nc_v4_u32_pure(ptr, loc=loc, ip=ip)
         hi = ld_global_nc_v4_u32_pure(ptr + Int64(16), loc=loc, ip=ip)
         return (*lo, *hi)
@@ -110,7 +110,7 @@ def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ld_global_nc_noalloc_evict_first_v8_f32(ptr: Int64, *, loc=None, ip=None):
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         res_lo = llvm.inline_asm(
             llvm.StructType.get_literal([T.f32()] * 4),
             [Int64(ptr).ir_value(loc=loc, ip=ip)],

@@ -27,13 +27,11 @@ class Sm80PagedSupertileKernel:
         num_heads: int,
         tile_block_q: int,
         tile_block_k: int,
-        supertile: bool = True,
         shared_pt: bool = True,
     ):
         self.num_heads = int(num_heads)
         self.tile_block_q = int(tile_block_q)
         self.tile_block_k = int(tile_block_k)
-        self.supertile = bool(supertile)
         self.shared_pt = bool(shared_pt)
         self.tile_q = 16 if self.shared_pt else 1
 
@@ -88,12 +86,12 @@ class Sm80PagedSupertileKernel:
         q_local = q_row - q_tile * Int32(self.tile_block_q)
         k_tile = local_k // Int32(self.tile_block_k)
         k_local = local_k - k_tile * Int32(self.tile_block_k)
-        tile_size = Int32(self.tile_block_q * self.tile_block_k)
+        tile_size = Int64(self.tile_block_q * self.tile_block_k)
         out_idx = (
-            q_tile * num_k_tiles * tile_size
-            + q_local * Int32(self.tile_block_k)
-            + k_tile * tile_size
-            + k_local
+            Int64(q_tile) * Int64(num_k_tiles) * tile_size
+            + Int64(q_local) * Int64(self.tile_block_k)
+            + Int64(k_tile) * tile_size
+            + Int64(k_local)
         )
         tile_logits[out_idx] = val
 

@@ -967,8 +967,13 @@ def _resolve_indexer_paged_route(
         if device.type == "cuda":
             props = torch.cuda.get_device_properties(device)
             compute_capability = (int(props.major), int(props.minor))
-    if compute_capability is not None and compute_capability[0] < 9:
-        return INDEXER_PAGED_ROUTE_TILED, None
+    if compute_capability is not None and compute_capability < (8, 9):
+        if route in (INDEXER_PAGED_ROUTE_AUTO, INDEXER_PAGED_ROUTE_TILED):
+            return INDEXER_PAGED_ROUTE_TILED, None
+        raise ValueError(
+            f"indexer paged route {route!r} requires compute capability >= (8, 9), "
+            f"got {compute_capability}"
+        )
     from b12x.attention.dsa_indexer.fp8_grouped_decode import (
         validate_fp8_grouped_decode_eligibility,
     )
@@ -990,7 +995,9 @@ def _resolve_indexer_paged_route(
     ):
         return INDEXER_PAGED_ROUTE_GROUPED, None
     if route == INDEXER_PAGED_ROUTE_AUTO:
-        if compute_capability is not None and compute_capability <= (8, 9):
+        if compute_capability == (8, 9):
+            # Non-grouped Ada (SM89) auto routes use tiled Sm80PagedSupertileKernel
+            # because packed_contiguous and paged_fused rely on SM120-only MXFP8 MMA.
             route = INDEXER_PAGED_ROUTE_TILED
         elif bool(caps.shared_page_table) or str(caps.mode) == "prefill":
             from b12x.attention.dsa_indexer.fp8_prefill_fused import (

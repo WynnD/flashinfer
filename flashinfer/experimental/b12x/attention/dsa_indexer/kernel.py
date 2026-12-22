@@ -2941,9 +2941,9 @@ def _run_paged_tiled_logits_kernel_common(
         if persistent_ctas is None
         else max(1, int(persistent_ctas))
     )
-    from b12x._lib.utils.pdl import supports_pdl as _supports_pdl
+    from b12x._lib.intrinsics.arch import supports_pdl as _supports_pdl
 
-    if not _supports_pdl():
+    if not _supports_pdl(device_index):
         from b12x.attention.dsa_indexer._sm80_scorer import Sm80PagedSupertileKernel
 
         shared_pt = (
@@ -2953,7 +2953,6 @@ def _run_paged_tiled_logits_kernel_common(
             q_fp8.shape[1],
             int(tile_block_q),
             int(tile_block_k),
-            supertile=supertile,
             shared_pt=shared_pt,
         )
         args = (
@@ -2970,6 +2969,7 @@ def _run_paged_tiled_logits_kernel_common(
             "sm80_supertile_v4",
             int(tile_block_q),
             int(tile_block_k),
+            bool(shared_pt),
             *common_cache_key,
         )
     elif supertile and stream_scorer:

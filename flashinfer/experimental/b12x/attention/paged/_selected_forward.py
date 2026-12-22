@@ -16,7 +16,7 @@ from threading import RLock
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from b12x._lib.utils.pdl import supports_pdl
+from b12x._lib.intrinsics.arch import supports_pdl
 import cutlass.utils.hopper_helpers as sm90_utils_basic
 import torch
 from cutlass import (
@@ -3477,6 +3477,7 @@ def _cache_key(
             q_heads=int(query.shape[1]),
             kv_heads=int(key_cache.shape[2]),
             enabled=selected_forward_fp8,
+            device=device_index,
         )
     )
     base_key: tuple[object, ...] = (

@@ -116,30 +116,7 @@ def sm120_small_grid_pdl_enabled(
     return bool(sm120_consumer_pdl_enabled(device, env_var=env_var, default=default))
 
 
-def supports_pdl() -> bool:
-    """Return whether the active compile target supports SM90+ Programmatic Dependent Launch."""
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key()
-    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
-        return arch_key[1][0] >= 9
-    return True
-
-
-def target_sm_version(arch: int) -> int:
-    """Clamp a caller-declared SM version to the active compile target capability."""
-    from b12x._lib.compiler import _device_arch_key
-
-    arch_key = _device_arch_key()
-    if arch_key is not None and len(arch_key) >= 2 and isinstance(arch_key[1], tuple):
-        major, minor = arch_key[1]
-        return min(int(arch), major * 10 + minor)
-    return int(arch)
-
-
 __all__ = [
-    "target_sm_version",
-    "supports_pdl",
     "parse_pdl_env",
     "sm120_consumer_pdl_enabled",
     "sm120_small_grid_pdl_enabled",

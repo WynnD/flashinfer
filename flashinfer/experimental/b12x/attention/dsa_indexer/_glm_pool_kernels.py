@@ -5,25 +5,7 @@
 import triton
 import triton.language as tl
 
-
-@triton.jit
-def _f32_to_e4m3fn_u8(x):
-    """Exact IEEE FP32 (clamped to [-448, 448]) -> FP8 E4M3FN uint8 with round-to-nearest-even."""
-    x = tl.minimum(tl.maximum(x, -448.0), 448.0)
-    bits = x.to(tl.int32, bitcast=True)
-    sign = (bits >> 24) & 0x80
-    abs_bits = bits & 0x7FFFFFFF
-    abs_f = abs_bits.to(tl.float32, bitcast=True)
-    # Subnormal (< 2^-6): exact RNE via magic FP32 addend 1.5 * 2^23 = 12582912.0 (0x4B400000)
-    sub_rounded = (abs_f * 512.0 + 12582912.0).to(tl.int32, bitcast=True) - 0x4B400000
-    # Normal (>= 2^-6): RNE dropping low 20 mantissa bits
-    lsb = (abs_bits >> 20) & 1
-    rounded = abs_bits + 0x0007FFFF + lsb
-    e4 = ((rounded >> 23) & 0xFF) - 120
-    m3 = (rounded >> 20) & 7
-    nrm_val = tl.minimum((e4 << 3) | m3, 0x7E)
-    mag = tl.where(abs_bits < 0x3C800000, sub_rounded, nrm_val)
-    return (sign | mag).to(tl.uint8)
+from b12x._lib.utils.fp8_sw import f32_to_e4m3fn_u8 as _f32_to_e4m3fn_u8
 
 
 @triton.jit
@@ -180,6 +162,7 @@ def _decode_update_kernel(
     FP8_MAX: tl.constexpr,
     BLOCK_D: tl.constexpr,
     PACKED_MAIN_SLOTS: tl.constexpr,
+    STORE_U8: tl.constexpr = False,
 ):
     request = tl.program_id(0)
     state_slot = tl.load(state_slots + request).to(tl.int64)
@@ -267,6 +250,7 @@ def _decode_update_kernel(
             PAGE_SIZE,
             HEAD_DIM,
             FP8_MAX,
+            STORE_U8=STORE_U8,
         )
         base = state_slot * tail_stride_0 + physical_slot * tail_stride_2
         tl.store(tail + base + dim, current_key, mask=dim_mask)
@@ -301,6 +285,7 @@ def _prefill_pool_kernel(
     TAIL_CAPACITY: tl.constexpr,
     FP8_MAX: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STORE_U8: tl.constexpr = False,
 ):
     request = request_offset + tl.program_id(0)
     pool_ordinal = tl.program_id(1)
@@ -409,6 +394,7 @@ def _prefill_pool_kernel(
         PAGE_SIZE,
         HEAD_DIM,
         FP8_MAX,
+        STORE_U8=STORE_U8,
     )
 
 

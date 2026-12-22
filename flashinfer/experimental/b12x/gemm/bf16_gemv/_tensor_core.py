@@ -36,9 +36,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.arch import supports_v8_global_load
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
-    _supports_v8_global_load,
     ld_global_nc_v4_u32_pure,
     ld_global_v4_u32,
     get_ptr_as_int64,
@@ -156,7 +156,7 @@ def _createpolicy_evict_first(*, loc=None, ip=None) -> Uint64:
 
 @dsl_user_op
 def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         lo = ld_global_v4_u32(ptr, loc=loc, ip=ip)
         hi = ld_global_v4_u32(ptr + Int64(16), loc=loc, ip=ip)
         return (*lo, *hi)
@@ -178,7 +178,7 @@ def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
-    if not _supports_v8_global_load():
+    if not supports_v8_global_load():
         lo = ld_global_nc_v4_u32_pure(ptr, loc=loc, ip=ip)
         hi = ld_global_nc_v4_u32_pure(ptr + Int64(16), loc=loc, ip=ip)
         return (*lo, *hi)

@@ -45,11 +45,12 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.arch import supports_pdl
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
-from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled, supports_pdl
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 from ._tuning import CHUNK_TOKENS, KEY_HEAD_DIM, RecordLayout, VALUE_HEAD_DIM
@@ -106,10 +107,15 @@ def _cp_async_16_zfill(
 @dsl_user_op
 def _cp_async_mbarrier_arrive_noinc(mbar_addr: Int32, *, loc=None, ip=None):
     """Arrive on ``mbar`` once prior cp.async transfers of this thread complete."""
+    ptx = (
+        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];"
+        if supports_pdl()
+        else "cp.async.mbarrier.arrive.noinc.shared.b64 [$0];"
+    )
     llvm.inline_asm(
         None,
         [Int32(mbar_addr).ir_value(loc=loc, ip=ip)],
-        "cp.async.mbarrier.arrive.noinc.shared.b64 [$0];",
+        ptx,
         "r",
         has_side_effects=True,
         is_align_stack=False,
@@ -171,10 +177,10 @@ def _mbarrier_arrive_sm80(mbar_addr: Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _mbarrier_try_wait_sm80(
+def _mbarrier_test_wait_sm80(
     mbar_addr: Int32, phase: Int32, *, loc=None, ip=None
 ) -> Int32:
-    """SM80+ mbarrier.try_wait.parity.shared.b64 returning 1 when complete, 0 otherwise."""
+    """SM80+ mbarrier.test_wait.parity.shared.b64 returning 1 when complete, 0 otherwise."""
     res = llvm.inline_asm(
         T.i32(),
         [
@@ -1694,7 +1700,7 @@ class _RecurrenceKernel:
                         if cutlass.const_expr(supports_pdl()):
                             cute.arch.mbarrier_wait(empty_bar + stage, phase=prod_phase)
                         else:
-                            while _mbarrier_try_wait_sm80(
+                            while _mbarrier_test_wait_sm80(
                                 shared_ptr_to_u32(empty_bar + stage), prod_phase
                             ) == Int32(0):
                                 pass
@@ -1793,7 +1799,7 @@ class _RecurrenceKernel:
                     if cutlass.const_expr(supports_pdl()):
                         cute.arch.mbarrier_wait(full_bar + stage, phase=cons_phase)
                     else:
-                        while _mbarrier_try_wait_sm80(
+                        while _mbarrier_test_wait_sm80(
                             shared_ptr_to_u32(full_bar + stage), cons_phase
                         ) == Int32(0):
                             pass
