@@ -21,6 +21,7 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    comm_launch_cluster,
     nanosleep_u32 as _nanosleep,
     pack_f32x2_to_bf16x2,
     unpack_bf16x2,
@@ -226,7 +227,7 @@ class _HierarchicalLaunch:
             ).launch(
                 grid=(1, 1, 1),
                 block=(32, 1, 1),
-                cluster=(1, 1, 1),
+                cluster=comm_launch_cluster(),
                 stream=stream,
             )
         self.kernel(
@@ -258,7 +259,7 @@ class _HierarchicalLaunch:
         ).launch(
             grid=(blocks, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

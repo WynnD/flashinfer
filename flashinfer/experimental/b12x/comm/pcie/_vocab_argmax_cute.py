@@ -19,7 +19,7 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
-from ._cute_intrinsics import nanosleep_u32 as _nanosleep
+from ._cute_intrinsics import comm_launch_cluster, nanosleep_u32 as _nanosleep
 
 
 ISLAND_SIZE = 4
@@ -305,7 +305,7 @@ class _VocabArgmaxLaunch:
         ).launch(
             grid=(batch, 1, 1),
             block=(THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

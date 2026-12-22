@@ -9,11 +9,95 @@ the surrounding kernels remain in Python/CuTe DSL.
 
 from __future__ import annotations
 
+import sys
 from typing import Tuple
 
 from cutlass import Float32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+import torch
+
+
+def _valid_capability(value: object) -> tuple[int, int] | None:
+    if (
+        isinstance(value, (tuple, list))
+        and len(value) == 2
+        and all(type(v) is int and v >= 0 for v in value)
+    ):
+        return (int(value[0]), int(value[1]))
+    return None
+
+
+def comm_target_capability(device: object = None) -> tuple[int, int] | None:
+    """Resolve the target ``(major, minor)`` capability, failing closed to ``None``.
+
+    Checks explicit device capability attributes, active offline compile targets
+    in ``b12x._lib.compiler``, and live ``torch.cuda.get_device_capability``.
+    """
+    if device is not None:
+        cap = _valid_capability(getattr(device, "compute_capability", None))
+        if cap is not None:
+            return cap
+        identity = getattr(device, "identity", None)
+        if identity is not None:
+            cap = _valid_capability(getattr(identity, "compute_capability", None))
+            if cap is not None:
+                return cap
+
+    ordinal: int | None = None
+    if isinstance(device, int) and not isinstance(device, bool):
+        ordinal = int(device)
+    elif isinstance(device, (torch.device, str)):
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            return None
+        ordinal = dev.index
+
+    compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
+        "flashinfer.experimental.b12x._lib.compiler"
+    )
+    if compiler is not None:
+        offline_ordinal = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+        if offline_ordinal is not None:
+            target_ord = int(offline_ordinal) if ordinal is None else int(ordinal)
+            arch_keys = getattr(compiler, "_DEVICE_ARCH_KEYS", None)
+            if isinstance(arch_keys, dict):
+                arch_key = arch_keys.get(target_ord)
+                if arch_key is None and target_ord != int(offline_ordinal):
+                    arch_key = arch_keys.get(int(offline_ordinal))
+                if arch_key is not None and len(arch_key) >= 2:
+                    return _valid_capability(arch_key[1])
+            return None
+
+    if not torch.cuda.is_available():
+        return None
+    try:
+        target = torch.cuda.current_device() if ordinal is None else ordinal
+        cap = torch.cuda.get_device_capability(target)
+        return (int(cap[0]), int(cap[1]))
+    except (AssertionError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def comm_target_supports_clusters_and_pdl(device: object = None) -> bool:
+    """Return True when the target architecture supports CTA clusters, PDL, and native bf16x2 add."""
+    cap = comm_target_capability(device)
+    return cap is not None and cap[0] >= 9
+
+
+def comm_target_supports_fp8_hw(device: object = None) -> bool:
+    """Return True when the target architecture supports hardware E4M3FN PTX conversions."""
+    cap = comm_target_capability(device)
+    return cap is not None and cap >= (8, 9)
+
+
+def comm_launch_cluster(
+    cluster: tuple[int, int, int] = (1, 1, 1),
+    *,
+    device: object = None,
+) -> tuple[int, int, int] | None:
+    """Return ``cluster`` on cluster-capable targets (major >= 9), else ``None``."""
+    return cluster if comm_target_supports_clusters_and_pdl(device) else None
 
 
 @dsl_user_op
@@ -311,7 +395,23 @@ def add_f16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def add_bf16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two packed BF16 lanes with round-to-nearest semantics."""
-
+    if comm_target_supports_clusters_and_pdl():
+        return Uint32(
+            llvm.inline_asm(
+                T.i32(),
+                [
+                    Uint32(left).ir_value(loc=loc, ip=ip),
+                    Uint32(right).ir_value(loc=loc, ip=ip),
+                ],
+                "add.rn.bf16x2 $0, $1, $2;",
+                "=r,r,r",
+                has_side_effects=False,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -319,7 +419,21 @@ def add_bf16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
                 Uint32(left).ir_value(loc=loc, ip=ip),
                 Uint32(right).ir_value(loc=loc, ip=ip),
             ],
-            "add.rn.bf16x2 $0, $1, $2;",
+            """
+            {
+                .reg .b16 a0, a1, b0, b1;
+                .reg .f32 fa0, fa1, fb0, fb1, s0, s1;
+                mov.b32 {a0, a1}, $1;
+                mov.b32 {b0, b1}, $2;
+                cvt.f32.bf16 fa0, a0;
+                cvt.f32.bf16 fa1, a1;
+                cvt.f32.bf16 fb0, b0;
+                cvt.f32.bf16 fb1, b1;
+                add.rn.f32 s0, fa0, fb0;
+                add.rn.f32 s1, fa1, fb1;
+                cvt.rn.bf16x2.f32 $0, s1, s0;
+            }
+            """,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -327,6 +441,160 @@ def add_bf16x2(left: Uint32, right: Uint32, *, loc=None, ip=None) -> Uint32:
             loc=loc,
             ip=ip,
         )
+    )
+
+
+def _sw_f32x4_to_e4m3x4_ptx() -> str:
+    lines = [
+        "{",
+        "    .reg .u32 bits, sgn, abs_b, sub_b, mag_sub, lsb, rbias, rnd, mag_norm, mag, bval, acc;",
+        "    .reg .f32 abs_f, sub_f;",
+        "    .reg .pred p_sub, p_ovf, p_nan;",
+        "    mov.u32 acc, 0;",
+    ]
+    for idx in range(4):
+        shift = idx * 8
+        lines.extend(
+            [
+                f"    mov.b32 bits, ${idx + 1};",
+                "    shr.u32 sgn, bits, 24;",
+                "    and.b32 sgn, sgn, 0x80;",
+                "    and.b32 abs_b, bits, 0x7fffffff;",
+                "    mov.b32 abs_f, abs_b;",
+                "    add.rn.f32 sub_f, abs_f, 0f46800000;",
+                "    mov.b32 sub_b, sub_f;",
+                "    and.b32 mag_sub, sub_b, 0xf;",
+                "    shr.u32 lsb, abs_b, 20;",
+                "    and.b32 lsb, lsb, 1;",
+                "    add.u32 rbias, lsb, 0x7ffff;",
+                "    add.u32 rnd, abs_b, rbias;",
+                "    sub.u32 rnd, rnd, 0x3c000000;",
+                "    shr.u32 mag_norm, rnd, 20;",
+                "    setp.lt.u32 p_sub, abs_b, 0x3c800000;",
+                "    selp.b32 mag, mag_sub, mag_norm, p_sub;",
+                "    setp.ge.u32 p_ovf, abs_b, 0x43e00000;",
+                "    selp.b32 mag, 0x7e, mag, p_ovf;",
+                "    setp.gt.u32 p_nan, abs_b, 0x7f800000;",
+                "    selp.b32 mag, 0x7f, mag, p_nan;",
+                "    or.b32 bval, sgn, mag;",
+                f"    shl.b32 bval, bval, {shift};" if shift else "    // lane 0",
+                "    or.b32 acc, acc, bval;",
+            ]
+        )
+    lines.extend(["    mov.b32 $0, acc;", "}"])
+    return "\n".join(lines)
+
+
+def _sw_e4m3x4_to_f32x4_ptx() -> str:
+    lines = [
+        "{",
+        "    .reg .u32 b, sgn, mag, exp, mant, n_exp, m_bits, norm_bits, sub_bits, res_bits;",
+        "    .reg .f32 sub_f;",
+        "    .reg .pred p_sub, p_nan;",
+    ]
+    for idx in range(4):
+        shift = idx * 8
+        lines.extend(
+            [
+                f"    shr.u32 b, $4, {shift};" if shift else "    mov.b32 b, $4;",
+                "    and.b32 sgn, b, 0x80;",
+                "    shl.b32 sgn, sgn, 24;",
+                "    and.b32 mag, b, 0x7f;",
+                "    shr.u32 exp, mag, 3;",
+                "    and.b32 mant, mag, 7;",
+                "    add.u32 n_exp, exp, 120;",
+                "    shl.b32 n_exp, n_exp, 23;",
+                "    shl.b32 m_bits, mant, 20;",
+                "    or.b32 norm_bits, n_exp, m_bits;",
+                "    or.b32 sub_bits, m_bits, 0x3c800000;",
+                "    mov.b32 sub_f, sub_bits;",
+                "    sub.rn.f32 sub_f, sub_f, 0f3C800000;",
+                "    mov.b32 sub_bits, sub_f;",
+                "    setp.eq.u32 p_sub, exp, 0;",
+                "    selp.b32 res_bits, sub_bits, norm_bits, p_sub;",
+                "    setp.eq.u32 p_nan, mag, 127;",
+                "    selp.b32 res_bits, 0x7fc00000, res_bits, p_nan;",
+                "    or.b32 res_bits, res_bits, sgn;",
+                f"    mov.b32 ${idx}, res_bits;",
+            ]
+        )
+    lines.append("}")
+    return "\n".join(lines)
+
+
+_SW_F32X4_TO_E4M3X4_PTX = _sw_f32x4_to_e4m3x4_ptx()
+_SW_E4M3X4_TO_F32X4_PTX = _sw_e4m3x4_to_f32x4_ptx()
+
+
+@dsl_user_op
+def comm_cvt_f32x4_to_e4m3x4(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Convert 4 float32 values to 4 packed E4M3FN bytes (hw on >= SM89, bit-exact sw on SM80/SM86)."""
+    if comm_target_supports_fp8_hw():
+        from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+
+        return cvt_f32x4_to_e4m3x4(v0, v1, v2, v3, loc=loc, ip=ip)
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(v0).ir_value(loc=loc, ip=ip),
+                Float32(v1).ir_value(loc=loc, ip=ip),
+                Float32(v2).ir_value(loc=loc, ip=ip),
+                Float32(v3).ir_value(loc=loc, ip=ip),
+            ],
+            _SW_F32X4_TO_E4M3X4_PTX,
+            "=r,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def comm_cvt_e4m3x4_to_f32x4(
+    packed_u32: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Decode 4 packed E4M3FN bytes to 4 float32 values (hw on >= SM89, bit-exact sw on SM80/SM86)."""
+    if comm_target_supports_fp8_hw():
+        from b12x._lib.intrinsics.conversion import (
+            cvt_e4m3x2_to_f16x2_pair,
+            f16x2_to_f32x2,
+        )
+
+        h01, h23 = cvt_e4m3x2_to_f16x2_pair(packed_u32, loc=loc, ip=ip)
+        f0, f1 = f16x2_to_f32x2(h01, loc=loc, ip=ip)
+        f2, f3 = f16x2_to_f32x2(h23, loc=loc, ip=ip)
+        return (f0, f1, f2, f3)
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Uint32(packed_u32).ir_value(loc=loc, ip=ip)],
+        _SW_E4M3X4_TO_F32X4_PTX,
+        "=&f,=&f,=&f,=&f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
     )
 
 
@@ -612,14 +880,7 @@ def graph_epoch_arrive_serialized(
     the next launch.
     """
 
-    llvm.inline_asm(
-        None,
-        [
-            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
-            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
-            Uint32(blocks).ir_value(loc=loc, ip=ip),
-        ],
-        """
+    ptx = """
         {
             .reg .pred not_last;
             .reg .b32 prior, last, generation;
@@ -633,7 +894,17 @@ def graph_epoch_arrive_serialized(
             st.relaxed.gpu.global.u32 [$0], generation;
         serialized_epoch_arrive_done:
         }
-        """,
+        """
+    if not comm_target_supports_clusters_and_pdl():
+        ptx = ptx.replace("fence.acquire.gpu;", "fence.acq_rel.gpu;")
+    llvm.inline_asm(
+        None,
+        [
+            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
+            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
+            Uint32(blocks).ir_value(loc=loc, ip=ip),
+        ],
+        ptx,
         "l,l,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -665,14 +936,7 @@ def plain_graph_epoch_arrive(
     before returning.  Pull and fused collectives use separate counters.
     """
 
-    llvm.inline_asm(
-        None,
-        [
-            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
-            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
-            Uint32(blocks).ir_value(loc=loc, ip=ip),
-        ],
-        """
+    ptx = """
         {
             .reg .pred not_last, rollover;
             .reg .b32 prior, last, generation, next_generation;
@@ -688,7 +952,17 @@ def plain_graph_epoch_arrive(
             st.relaxed.gpu.global.u32 [$0], next_generation;
         plain_epoch_arrive_done:
         }
-        """,
+        """
+    if not comm_target_supports_clusters_and_pdl():
+        ptx = ptx.replace("fence.acquire.gpu;", "fence.acq_rel.gpu;")
+    llvm.inline_asm(
+        None,
+        [
+            Int64(epoch_addr).ir_value(loc=loc, ip=ip),
+            Int64(arrived_addr).ir_value(loc=loc, ip=ip),
+            Uint32(blocks).ir_value(loc=loc, ip=ip),
+        ],
+        ptx,
         "l,l,r",
         has_side_effects=True,
         is_align_stack=False,

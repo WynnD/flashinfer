@@ -110,14 +110,17 @@ def allocate_shared_buffer(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with >= 2 visible CUDA devices.
+    """True on SM120/SM121 or Ampere/Ada (SM80/SM86/SM89) with >= 2 visible CUDA devices.
 
     Device programs are compiled and primed by PreparationSession before use;
     no repo-authored C++/CUDA extension or runtime nvcc build is involved.
     """
     import torch
+    from ._cute_intrinsics import comm_target_capability
 
-    return is_b12x(device) and torch.cuda.device_count() >= 2
+    cap = comm_target_capability(device)
+    arch_ok = is_b12x(device) or cap in ((8, 0), (8, 6), (8, 9))
+    return arch_ok and torch.cuda.device_count() >= 2
 
 
 __all__ = [

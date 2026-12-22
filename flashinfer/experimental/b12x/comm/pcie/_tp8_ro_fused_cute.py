@@ -31,6 +31,7 @@ from b12x._lib.utils.device import (
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    comm_launch_cluster,
     ld_relaxed_gpu_u32,
     ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
@@ -365,7 +366,7 @@ class _TP8RoMix7168Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -891,7 +892,7 @@ class _TP8RoNorm3584Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1105,7 +1106,7 @@ class _TP8RoResNorm7168Launch:
         ).launch(
             grid=(self._ab + self._rows, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

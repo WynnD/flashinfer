@@ -37,6 +37,8 @@ from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
     add_bf16x2,
     add_rn_f32,
+    comm_launch_cluster,
+    comm_target_supports_clusters_and_pdl,
     mul_rn_f32,
     ld_global_u32,
     ld_global_u64,
@@ -444,10 +446,15 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
-        self._pdl = bool(use_pdl) and transport in (
-            "pull",
-            "remote_push_full",
-            "remote_push_rsag",
+        self._pdl = (
+            bool(use_pdl)
+            and transport
+            in (
+                "pull",
+                "remote_push_full",
+                "remote_push_rsag",
+            )
+            and comm_target_supports_clusters_and_pdl()
         )
 
     @cute.jit
@@ -508,7 +515,7 @@ class _OneshotLaunch(_PackedMath):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -2174,7 +2181,7 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -3101,7 +3108,7 @@ class _FusedOneshotLaunch(_PackedMath):
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -4058,7 +4065,11 @@ def _oneshot_process_key(
     use_pdl: bool = True,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_pdl = (
+        bool(use_pdl)
+        and transport in _ONESHOT_PDL_TRANSPORTS
+        and comm_target_supports_clusters_and_pdl(device_index)
+    )
     return (
         str(dtype_name),
         int(world_size),
@@ -4166,7 +4177,7 @@ def _get_oneshot_launcher_cached(
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    use_pdl = bool(use_pdl)
+    use_pdl = bool(use_pdl) and comm_target_supports_clusters_and_pdl(device_index)
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -4333,7 +4344,7 @@ def _get_trimmed_oneshot_launcher_cached(
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    use_pdl = bool(use_pdl)
+    use_pdl = bool(use_pdl) and comm_target_supports_clusters_and_pdl(device_index)
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -4513,7 +4524,11 @@ def get_oneshot_launcher(
     use_pdl: bool = True,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_pdl = (
+        bool(use_pdl)
+        and transport in _ONESHOT_PDL_TRANSPORTS
+        and comm_target_supports_clusters_and_pdl(device_index)
+    )
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached(
             dtype_name,
@@ -4561,7 +4576,11 @@ def _get_oneshot_launcher_uncached(
     use_pdl: bool = True,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
-    resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_pdl = (
+        bool(use_pdl)
+        and transport in _ONESHOT_PDL_TRANSPORTS
+        and comm_target_supports_clusters_and_pdl(device_index)
+    )
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached.__wrapped__(
             dtype_name,

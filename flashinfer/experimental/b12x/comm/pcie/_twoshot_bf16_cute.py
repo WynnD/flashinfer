@@ -39,6 +39,8 @@ from b12x._lib.utils.pointers import make_ptr
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys, _threadfence_sys
 from ._cute_intrinsics import (
     add_bf16x2,
+    comm_launch_cluster,
+    comm_target_supports_clusters_and_pdl,
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
     ld_relaxed_sys_global_v4_u32,
@@ -106,6 +108,10 @@ class _TwoShotBf16Launch:
                 "two-shot fused addend is only supported on reduce_scatter"
             )
         self._pairwise = bool(pairwise)
+        if self._pairwise and not comm_target_supports_clusters_and_pdl():
+            raise ValueError(
+                "pairwise 8-CTA cluster two-shot BF16 requires a cluster-capable GPU (major >= 9)"
+            )
         self._operation = operation
         self._world_size = int(world_size)
         self._rank = int(rank)
@@ -225,7 +231,7 @@ class _TwoShotBf16Launch:
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(8 if self._pairwise else 1, 1, 1),
+            cluster=comm_launch_cluster((8 if self._pairwise else 1, 1, 1)),
             stream=stream,
         )
 
@@ -846,7 +852,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
                 f"invalid two-shot pull skip_rank {skip_rank} for world size {world_size}"
             )
         self._skip_rank = skip_rank
-        self._pdl = bool(use_pdl)
+        self._pdl = bool(use_pdl) and comm_target_supports_clusters_and_pdl()
 
     @cute.jit
     def __call__(
@@ -940,7 +946,7 @@ class _TwoShotPullAllReduceLaunch(_TwoShotBf16Launch):
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
             use_pdl=self._pdl,
         )
@@ -1209,7 +1215,7 @@ def _get_twoshot_bf16_allreduce_launcher_cached(
     """Compile the single-launch pull-based bf16 all-reduce specialization."""
     has_addend = bool(has_addend)
     skip_rank = int(skip_rank)
-    use_pdl = bool(use_pdl)
+    use_pdl = bool(use_pdl) and comm_target_supports_clusters_and_pdl(device_index)
     process_key = _bf16_process_key(
         "all_reduce_pull",
         world_size,
@@ -1408,7 +1414,7 @@ def get_twoshot_bf16_allreduce_launcher(
         device_index,
         bool(has_addend),
         int(skip_rank),
-        bool(use_pdl),
+        bool(use_pdl) and comm_target_supports_clusters_and_pdl(device_index),
     )
 
 

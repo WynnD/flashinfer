@@ -66,12 +66,19 @@ def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
     )
 
 
+from ._cute_intrinsics import comm_target_supports_clusters_and_pdl
+
+
 @dsl_user_op
 def _fence_acquire_sys(*, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
         [],
-        "fence.acquire.sys;",
+        (
+            "fence.acquire.sys;"
+            if comm_target_supports_clusters_and_pdl()
+            else "fence.acq_rel.sys;"
+        ),
         "~{memory}",
         has_side_effects=True,
         is_align_stack=False,

@@ -36,6 +36,8 @@ from ._dcp_cute_common import (
     block_pair_barrier,
 )
 from ._cute_intrinsics import (
+    comm_launch_cluster,
+    comm_target_supports_clusters_and_pdl,
     float_order_key,
     graph_epoch_arrive_serialized,
     redux_max_u32,
@@ -472,6 +474,10 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
         if pairwise and world_size != 4:
             raise ValueError("pairwise payloads require world size four")
         self._pairwise = bool(pairwise)
+        if self._pairwise and not comm_target_supports_clusters_and_pdl():
+            raise ValueError(
+                "pairwise 8-CTA cluster DCP all-to-all requires a cluster-capable GPU (major >= 9)"
+            )
         self._hier_dcp8 = bool(
             hier_dcp8 and self._world_size == 8 and not self._pairwise
         )
@@ -585,7 +591,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 1,
             ),
             min_blocks_per_mp=1,
-            cluster=(8 if self._pairwise else 1, 1, 1),
+            cluster=comm_launch_cluster((8 if self._pairwise else 1, 1, 1)),
             stream=stream,
         )
 
@@ -1654,7 +1660,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -2295,7 +2301,7 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -2843,7 +2849,7 @@ class _KimiTopK16Launch:
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

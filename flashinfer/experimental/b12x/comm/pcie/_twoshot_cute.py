@@ -22,7 +22,6 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.intrinsics.conversion import cvt_e4m3x4_to_f32x4
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_f32,
     ld_global_nc_u32,
@@ -35,6 +34,8 @@ from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
+    comm_cvt_e4m3x4_to_f32x4 as cvt_e4m3x4_to_f32x4,
+    comm_launch_cluster,
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
     ld_relaxed_sys_global_v4_u32,
@@ -269,7 +270,7 @@ class _TwoShotLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

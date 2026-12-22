@@ -38,9 +38,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
-    cvt_e4m3x4_to_f32x4,
     cvt_e8m0_to_f32,
-    cvt_f32x4_to_e4m3x4,
     pow2_ceil_ue8m0,
     ue8m0_to_output_scale,
 )
@@ -58,6 +56,10 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    comm_cvt_e4m3x4_to_f32x4 as cvt_e4m3x4_to_f32x4,
+    comm_cvt_f32x4_to_e4m3x4 as cvt_f32x4_to_e4m3x4,
+    comm_launch_cluster,
+    comm_target_supports_clusters_and_pdl,
     ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
     st_relaxed_sys_global_v4_u32,
@@ -200,7 +202,9 @@ class _WireMxfp8RSAGLaunch:
         self._threads = int(threads)
         self._warps = self._threads // _WARP_SIZE
         self._pairwise = bool(pairwise)
-        self._release_dependents = bool(release_dependents)
+        self._release_dependents = (
+            bool(release_dependents) and comm_target_supports_clusters_and_pdl()
+        )
 
     @cute.jit
     def __call__(
@@ -278,7 +282,7 @@ class _WireMxfp8RSAGLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(self._threads, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1151,6 +1155,9 @@ def _compiled_wire_mxfp8_rsag(
     release_dependents: bool,
     device_index: int,
 ) -> Callable:
+    resolved_release = bool(
+        release_dependents
+    ) and comm_target_supports_clusters_and_pdl(device_index)
     del device_index  # part of the process-local @program_cache key
     launch = _WireMxfp8RSAGLaunch(
         world_size=world_size,
@@ -1164,7 +1171,7 @@ def _compiled_wire_mxfp8_rsag(
         zero_centered=zero_centered,
         threads=threads,
         pairwise=pairwise,
-        release_dependents=release_dependents,
+        release_dependents=resolved_release,
     )
     cache_key = (
         int(world_size),
@@ -1178,7 +1185,7 @@ def _compiled_wire_mxfp8_rsag(
         bool(zero_centered),
         int(threads),
         bool(pairwise),
-        bool(release_dependents),
+        bool(resolved_release),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -1250,6 +1257,9 @@ def get_wire_mxfp8_rsag_launcher(
 ) -> Callable:
     """Compile or return the cached fused PCIe RS + RMSNorm + MXFP8 AG launcher."""
     device_index = _resolve_device_index(device)
+    resolved_release = bool(
+        release_dependents
+    ) and comm_target_supports_clusters_and_pdl(device_index)
     return _compiled_wire_mxfp8_rsag(
         int(world_size),
         int(rank),
@@ -1262,7 +1272,7 @@ def get_wire_mxfp8_rsag_launcher(
         bool(zero_centered),
         int(threads),
         bool(pairwise),
-        bool(release_dependents),
+        bool(resolved_release),
         device_index,
     )
 
