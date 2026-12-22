@@ -14,7 +14,8 @@ strictly over the active superpages ``[start_sp, end_sp)`` in chunks of
    local rank's own ``group_bytes`` slices into caller ``dst``.
 3. Synchronizes per-CTA across all ``world_size`` DCP peers via
    ``block_pair_barrier`` (system-scope ``fence.acq_rel.sys`` +
-   ``st.release.sys`` / ``ld.acquire.sys`` + ``fence.acquire.sys``).
+   ``st.release.sys`` / ``ld.acquire.sys`` + ``fence.acquire.sys`` on
+   ``major >= 9``, or ``fence.acq_rel.sys`` on ``major < 9``).
 4. Reads received remote peers' chunks from local L2-coherent staging
    (``ld.global.cg.v4.u32``) and uninterleaves them directly into caller ``dst``
    matching ``_dcp_uninterleave_pages_kernel`` (AoS, ``planar_index=False``) or
@@ -35,6 +36,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
+from ._cute_intrinsics import comm_launch_cluster, comm_target_device_context
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint8, Uint32
@@ -225,7 +227,7 @@ class _DCPKVReconstructLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -631,61 +633,61 @@ def _get_compiled_dcp_kv_reconstruct(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one dynamic-``end_sp`` DCP KV reconstruct launcher."""
-    del device_index  # keep device-local program handles distinct in @program_cache
-    launch = _DCPKVReconstructLaunch(
-        world_size=world_size,
-        rank=rank,
-        threads=threads,
-        bounds_i64=bounds_i64,
-        planar_index=planar_index,
-    )
-    key = (
-        int(world_size),
-        int(rank),
-        int(threads),
-        bool(bounds_i64),
-        bool(planar_index),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile",
-        target=launch,
-        cache_key=key,
-    )
-    u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    i32_ptr = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    bounds_dtype = Int64 if bounds_i64 else Int32
-    bounds_align = 8 if bounds_i64 else 4
-    bounds_ptr = make_ptr(
-        bounds_dtype, 16, cute.AddressSpace.gmem, assumed_align=bounds_align
-    )
-    u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    sample_page_bytes = 8704 if planar_index else 18432
-    sample_group_bytes = 1088 if planar_index else 2304
-    raw = b12x_compile(
-        launch,
-        u8_ptr,
-        i32_ptr,
-        u8_ptr,
-        bounds_ptr,
-        bounds_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        1,
-        1,
-        sample_page_bytes,
-        sample_group_bytes,
-        8,
-        1,
-        8 << 20,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_reconstruct",
-            2,
-            key,
-            labels=("world_size", "rank", "threads", "bounds_i64", "planar_index"),
-        ),
-    )
+    with comm_target_device_context(device_index):
+        launch = _DCPKVReconstructLaunch(
+            world_size=world_size,
+            rank=rank,
+            threads=threads,
+            bounds_i64=bounds_i64,
+            planar_index=planar_index,
+        )
+        key = (
+            int(world_size),
+            int(rank),
+            int(threads),
+            bool(bounds_i64),
+            bool(planar_index),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile",
+            target=launch,
+            cache_key=key,
+        )
+        u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+        i32_ptr = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
+        bounds_dtype = Int64 if bounds_i64 else Int32
+        bounds_align = 8 if bounds_i64 else 4
+        bounds_ptr = make_ptr(
+            bounds_dtype, 16, cute.AddressSpace.gmem, assumed_align=bounds_align
+        )
+        u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+        sample_page_bytes = 8704 if planar_index else 18432
+        sample_group_bytes = 1088 if planar_index else 2304
+        raw = b12x_compile(
+            launch,
+            u8_ptr,
+            i32_ptr,
+            u8_ptr,
+            bounds_ptr,
+            bounds_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            1,
+            1,
+            sample_page_bytes,
+            sample_group_bytes,
+            8,
+            1,
+            8 << 20,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_reconstruct",
+                2,
+                key,
+                labels=("world_size", "rank", "threads", "bounds_i64", "planar_index"),
+            ),
+        )
 
     def run(
         cache_ptr: int,

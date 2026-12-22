@@ -208,8 +208,34 @@ layout; launch tuning does not discover arbitrary topologies.
 
 ## Validation
 
-Run the standalone group test with two or four visible peer-accessible SM120
-GPUs:
+### Architecture support
+
+`b12x.comm.pcie.is_supported()` accepts SM120/SM121 as well as Ampere
+(`SM80`/`SM86`) and Ada (`SM89`) GPUs when `nvidia-cutlass-dsl` is installed
+and at least two CUDA devices are visible. Non-clustered collectives lower
+SM90+ features automatically on `major < 9`:
+
+- Singleton `cluster=(1, 1, 1)` launch metadata is omitted.
+- Programmatic Dependent Launch (`use_pdl` / `release_dependents`) is disabled.
+- `add_bf16x2` lowers to IEEE-754 RN FP32 arithmetic instead of `add.rn.bf16x2`.
+- Acquire-only fences (`fence.acquire.{gpu,sys}`) lower to
+  `fence.acq_rel.{gpu,sys}`.
+- FP8 E4M3FN conversions use hardware PTX on `>= (8, 9)` (Ada and Blackwell)
+  and bit-exact software PTX on `< (8, 9)` (Ampere).
+- Eight-CTA clustered modes (pairwise `lse_reduce_scatter`, pairwise BF16
+  two-shot, and `PhasedGather`) fail closed at CuTe trace/compile time when
+  the target lacks hardware cluster support (`major < 9`), while
+  `_tuning.pairwise_device` restricts automatic pairwise tuning selection to
+  SM120 devices with at least 64 SMs.
+
+SM8x/SM89 capability contracts, offline `sm_86`/`sm_89`/`sm_120a` PTX lowering
+checks, and single-GPU intrinsic parity live in
+`tests/experimental/b12x/comm/test_sm8x_comm_pcie.py`.
+
+### Collective tuning tests
+
+Run the standalone SM120 collective-tuning test with two, four, or ten visible
+peer-accessible SM120 GPUs:
 
 ```sh
 B12X_RUN_COLLECTIVE_TUNING_TEST=1 python -m pytest -q \

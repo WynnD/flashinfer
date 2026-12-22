@@ -26,10 +26,11 @@ from b12x._lib.compiler import (
     compile as b12x_compile,
 )
 from b12x._lib.program_cache import program_cache
-from b12x._lib.intrinsics.conversion import (
-    cvt_e4m3x4_to_f32x4,
-    cvt_f32x4_to_e4m3x4,
-    f16x2_to_f32x2,
+from b12x._lib.intrinsics.conversion import f16x2_to_f32x2
+from ._cute_intrinsics import (
+    comm_cvt_e4m3x4_to_f32x4 as cvt_e4m3x4_to_f32x4,
+    comm_cvt_f32x4_to_e4m3x4 as cvt_f32x4_to_e4m3x4,
+    comm_launch_cluster,
 )
 from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
@@ -643,7 +644,7 @@ class _FlagLaunch:
         self.kernel(_one_tensor(flag_ptr), _one_tensor(counter_ptr)).launch(
             grid=(1, 1, 1),
             block=(1, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -682,7 +683,7 @@ class _AddLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -803,7 +804,7 @@ class _SmCopyLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -864,7 +865,7 @@ class _Add3Launch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -975,7 +976,7 @@ class _QuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1089,7 +1090,7 @@ class _DequantStoreLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1168,7 +1169,7 @@ class _DequantAccumLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1287,7 +1288,7 @@ class _DequantAccum9Launch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1373,7 +1374,7 @@ class _DequantAddQuantLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(_THREADS, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

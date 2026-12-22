@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 
 from b12x._lib.compile_plan import attach_programs
 import cuda.bindings.driver as cuda
+from ._cute_intrinsics import comm_launch_cluster
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
@@ -165,7 +166,7 @@ class _TopKOwnerStageLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

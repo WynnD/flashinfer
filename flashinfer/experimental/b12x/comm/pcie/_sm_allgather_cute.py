@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
+from ._cute_intrinsics import comm_launch_cluster, comm_target_device_context
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint8, Uint32
@@ -149,7 +150,7 @@ class _SmP2PAllGatherLaunch:
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -304,37 +305,37 @@ def _get_compiled_sm_p2p_all_gather(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one SM-P2P AllGather launcher specialization."""
-    del device_index  # keep device-local program handles distinct in @program_cache
-    launch = _SmP2PAllGatherLaunch(
-        world_size=world_size,
-        rank=rank,
-        threads=threads,
-    )
-    key = (int(world_size), int(rank), int(threads))
-    raise_if_kernel_resolution_frozen(
-        "cute.compile",
-        target=launch,
-        cache_key=key,
-    )
-    u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        u8_ptr,
-        u8_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        256,
-        256,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.sm_p2p_all_gather",
+    with comm_target_device_context(device_index):
+        launch = _SmP2PAllGatherLaunch(
+            world_size=world_size,
+            rank=rank,
+            threads=threads,
+        )
+        key = (int(world_size), int(rank), int(threads))
+        raise_if_kernel_resolution_frozen(
+            "cute.compile",
+            target=launch,
+            cache_key=key,
+        )
+        u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+        u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+        raw = b12x_compile(
+            launch,
+            u8_ptr,
+            u8_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            256,
+            256,
             1,
-            key,
-            labels=("world_size", "rank", "threads"),
-        ),
-    )
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.sm_p2p_all_gather",
+                1,
+                key,
+                labels=("world_size", "rank", "threads"),
+            ),
+        )
 
     def run(
         src_ptr: int,

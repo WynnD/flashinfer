@@ -16,6 +16,8 @@ from cutlass import Int32, Int64, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from ._cute_intrinsics import comm_target_supports_acquire_fence
+
 
 _FLAG_STRIDE = 32
 _MAX_RANKS = 16
@@ -68,10 +70,20 @@ def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def _fence_acquire_sys(*, loc=None, ip=None) -> None:
+    """Emit ``fence.acquire.sys`` on ``major >= 9``, or ``fence.acq_rel.sys`` on ``major < 9``.
+
+    PTX acquire-only fences require ``major >= 9``. On ``major < 9``, lowering to
+    ``fence.acq_rel.sys`` preserves cross-device acquire visibility (strictly
+    stronger) at the cost of draining stores to system scope.
+    """
     llvm.inline_asm(
         None,
         [],
-        "fence.acquire.sys;",
+        (
+            "fence.acquire.sys;"
+            if comm_target_supports_acquire_fence()
+            else "fence.acq_rel.sys;"
+        ),
         "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -209,6 +221,8 @@ def block_pair_barrier(
     cute.arch.sync_threads()
     # Establish formal PTX system-scope acquire semantics for every warp (including
     # Warps 1..N that did not participate in Warp 0's ld.acquire.sys poll loop).
+    # On major < 9 this intentionally lowers to fence.acq_rel.sys, trading an
+    # extra system-scope store drain per barrier phase for SM8x PTX legality.
     _fence_acquire_sys()
 
 

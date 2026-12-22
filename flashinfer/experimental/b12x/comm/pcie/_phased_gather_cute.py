@@ -6,6 +6,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
 from ._cute_intrinsics import (
+    comm_target_supports_clusters,
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
     sync_threads_after_u32,
@@ -47,6 +48,12 @@ class PhasedGather(SelectedGather):
         counter: Int64,
         stream: cuda.CUstream,
     ):
+        # Kernel-level guard checks cluster hardware support (major >= 9);
+        # _tuning.pairwise_device enforces the SM120 + sm_count >= 64 tuning gate.
+        if cutlass.const_expr(not comm_target_supports_clusters()):
+            raise ValueError(
+                "phased 8-CTA cluster gather requires a cluster-capable GPU (major >= 9)"
+            )
         self.phased(
             source, output, selector, stages, signals, rows, stride, offset, counter
         ).launch(

@@ -22,7 +22,6 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.program_cache import program_cache
-from b12x._lib.intrinsics.conversion import cvt_e4m3x4_to_f32x4
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_f32,
     ld_global_nc_u32,
@@ -35,6 +34,9 @@ from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._cute_intrinsics import (
+    comm_cvt_e4m3x4_to_f32x4 as cvt_e4m3x4_to_f32x4,
+    comm_launch_cluster,
+    comm_target_device_context,
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
     ld_relaxed_sys_global_v4_u32,
@@ -269,7 +271,7 @@ class _TwoShotLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -689,7 +691,6 @@ def get_twoshot_launcher(
         row_elems,
         device_index,
     )
-    del device_index  # part of the process-local cache key
     if world_size not in (2, 4, 8):
         raise ValueError(f"unsupported world size {world_size}")
     if rank < 0 or rank >= world_size:
@@ -700,65 +701,66 @@ def get_twoshot_launcher(
         raise ValueError("row_elems must be a positive multiple of 16")
 
     slot_bias = int(slot_bias) & 1
-    launch = _TwoShotLaunch(
-        operation,
-        world_size,
-        rank,
-        device_slot_selection,
-        slot_bias,
-        threads,
-        row_elems,
-    )
-    cache_key = (
-        operation,
-        int(world_size),
-        int(rank),
-        bool(device_slot_selection),
-        slot_bias,
-        int(threads),
-        int(row_elems),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    raw = b12x_compile(
-        launch,
-        make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        *(
-            make_ptr(
-                cutlass.Uint32,
-                16,
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            for _ in range(8)
-        ),
-        *(
-            make_ptr(
-                cutlass.Uint32,
-                16,
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            )
-            for _ in range(8)
-        ),
-        make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        0,
-        1,
-        1,
-        1,
-        256,
-        1,
-        16,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            f"comm.pcie.twoshot.{operation}",
-            4,
-            cache_key,
-        ),
-    )
+    with comm_target_device_context(device_index):
+        launch = _TwoShotLaunch(
+            operation,
+            world_size,
+            rank,
+            device_slot_selection,
+            slot_bias,
+            threads,
+            row_elems,
+        )
+        cache_key = (
+            operation,
+            int(world_size),
+            int(rank),
+            bool(device_slot_selection),
+            slot_bias,
+            int(threads),
+            int(row_elems),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        raw = b12x_compile(
+            launch,
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(cutlass.Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            *(
+                make_ptr(
+                    cutlass.Uint32,
+                    16,
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                for _ in range(8)
+            ),
+            *(
+                make_ptr(
+                    cutlass.Uint32,
+                    16,
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+                for _ in range(8)
+            ),
+            make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
+            0,
+            1,
+            1,
+            1,
+            256,
+            1,
+            16,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                f"comm.pcie.twoshot.{operation}",
+                4,
+                cache_key,
+            ),
+        )
 
     def run(
         payload_address: int,

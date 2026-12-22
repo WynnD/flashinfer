@@ -21,6 +21,8 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    comm_launch_cluster,
+    comm_target_device_context,
     nanosleep_u32 as _nanosleep,
     pack_f32x2_to_bf16x2,
     unpack_bf16x2,
@@ -226,7 +228,7 @@ class _HierarchicalLaunch:
             ).launch(
                 grid=(1, 1, 1),
                 block=(32, 1, 1),
-                cluster=(1, 1, 1),
+                cluster=comm_launch_cluster(),
                 stream=stream,
             )
         self.kernel(
@@ -258,7 +260,7 @@ class _HierarchicalLaunch:
         ).launch(
             grid=(blocks, 1, 1),
             block=[self._threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -768,67 +770,67 @@ def get_hierarchical_launcher(
 ) -> Callable[..., None]:
     """Return the rank-specialized bounded-peer launcher for this channel."""
 
-    del device_index  # retained in the process-local cache key
     if world_size not in (9, 10, 12, 16):
         raise ValueError(f"unsupported world size {world_size}")
     if not 0 <= rank < world_size:
         raise ValueError(f"invalid rank {rank} for world size {world_size}")
-    launch = _HierarchicalLaunch(
-        world_size,
-        rank,
-        threads=threads,
-        wait_nanosleep_cycles=wait_nanosleep_cycles,
-        double_buffered=double_buffered,
-        deferred_consumption=deferred_consumption,
-        vectorized_bf16x2=vectorized_bf16x2,
-    )
-    cache_key = (
-        int(world_size),
-        int(rank),
-        int(threads),
-        int(wait_nanosleep_cycles),
-        bool(double_buffered),
-        bool(deferred_consumption),
-        bool(vectorized_bf16x2),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    slab_placeholder = make_ptr(
-        cutlass.Uint8,
-        256,
-        cute.AddressSpace.gmem,
-        assumed_align=256,
-    )
-    raw = b12x_compile(
-        launch,
-        *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.hierarchical.bf16",
-            4,
-            cache_key,
-            labels=(
-                "world_size",
-                "rank",
-                "threads",
-                "wait_nanosleep_cycles",
-                "double_buffered",
-                "deferred_consumption",
-                "vectorized_bf16x2",
+    with comm_target_device_context(device_index):
+        launch = _HierarchicalLaunch(
+            world_size,
+            rank,
+            threads=threads,
+            wait_nanosleep_cycles=wait_nanosleep_cycles,
+            double_buffered=double_buffered,
+            deferred_consumption=deferred_consumption,
+            vectorized_bf16x2=vectorized_bf16x2,
+        )
+        cache_key = (
+            int(world_size),
+            int(rank),
+            int(threads),
+            int(wait_nanosleep_cycles),
+            bool(double_buffered),
+            bool(deferred_consumption),
+            bool(vectorized_bf16x2),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        slab_placeholder = make_ptr(
+            cutlass.Uint8,
+            256,
+            cute.AddressSpace.gmem,
+            assumed_align=256,
+        )
+        raw = b12x_compile(
+            launch,
+            *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.hierarchical.bf16",
+                4,
+                cache_key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "threads",
+                    "wait_nanosleep_cycles",
+                    "double_buffered",
+                    "deferred_consumption",
+                    "vectorized_bf16x2",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         slab_addresses: Sequence[int],

@@ -36,6 +36,8 @@ from ._dcp_cute_common import (
     block_pair_barrier,
 )
 from ._cute_intrinsics import (
+    comm_launch_cluster,
+    comm_target_supports_clusters,
     float_order_key,
     graph_epoch_arrive_serialized,
     redux_max_u32,
@@ -530,6 +532,12 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
         grid_x: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        # Kernel-level guard checks cluster hardware support (major >= 9);
+        # _tuning.pairwise_device enforces the SM120 + sm_count >= 64 tuning gate.
+        if cutlass.const_expr(self._pairwise and not comm_target_supports_clusters()):
+            raise ValueError(
+                "pairwise 8-CTA cluster DCP all-to-all requires a cluster-capable GPU (major >= 9)"
+            )
         self.kernel(
             local_output,
             local_lse,
@@ -585,7 +593,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 1,
             ),
             min_blocks_per_mp=1,
-            cluster=(8 if self._pairwise else 1, 1, 1),
+            cluster=comm_launch_cluster((8 if self._pairwise else 1, 1, 1)),
             stream=stream,
         )
 
@@ -1654,7 +1662,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
         ).launch(
             grid=(grid_x, 1, 1),
             block=(self._threads, 1, 1),
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -2295,7 +2303,7 @@ class _AllGatherPairLaunch(_DCPA2ABase):
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -2843,7 +2851,7 @@ class _KimiTopK16Launch:
             block=(self._threads, 1, 1),
             max_number_threads=(512, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 

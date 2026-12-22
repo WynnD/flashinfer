@@ -38,9 +38,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
-    cvt_e4m3x4_to_f32x4,
     cvt_e8m0_to_f32,
-    cvt_f32x4_to_e4m3x4,
     pow2_ceil_ue8m0,
     ue8m0_to_output_scale,
 )
@@ -58,6 +56,11 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
+    comm_cvt_e4m3x4_to_f32x4 as cvt_e4m3x4_to_f32x4,
+    comm_cvt_f32x4_to_e4m3x4 as cvt_f32x4_to_e4m3x4,
+    comm_launch_cluster,
+    comm_target_device_context,
+    comm_target_supports_pdl,
     ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
     st_relaxed_sys_global_v4_u32,
@@ -152,6 +155,13 @@ def _scale_mma_offset_u32(
     )
 
 
+def _resolve_wire_release_dependents(
+    release_dependents: bool,
+    device: object = None,
+) -> bool:
+    return bool(release_dependents) and comm_target_supports_pdl(device)
+
+
 class _WireMxfp8RSAGLaunch:
     """Single-launch fused PCIe RS + Residual + RMSNorm + MXFP8 AG kernel."""
 
@@ -200,7 +210,7 @@ class _WireMxfp8RSAGLaunch:
         self._threads = int(threads)
         self._warps = self._threads // _WARP_SIZE
         self._pairwise = bool(pairwise)
-        self._release_dependents = bool(release_dependents)
+        self._release_dependents = _resolve_wire_release_dependents(release_dependents)
 
     @cute.jit
     def __call__(
@@ -278,7 +288,7 @@ class _WireMxfp8RSAGLaunch:
             block=[self._threads, 1, 1],
             max_number_threads=(self._threads, 1, 1),
             min_blocks_per_mp=1,
-            cluster=(1, 1, 1),
+            cluster=comm_launch_cluster(),
             stream=stream,
         )
 
@@ -1151,85 +1161,85 @@ def _compiled_wire_mxfp8_rsag(
     release_dependents: bool,
     device_index: int,
 ) -> Callable:
-    del device_index  # part of the process-local @program_cache key
-    launch = _WireMxfp8RSAGLaunch(
-        world_size=world_size,
-        rank=rank,
-        rs_wire=rs_wire,
-        row_elems=row_elems,
-        has_residual=has_residual,
-        write_residual_out=write_residual_out,
-        write_scale_rows=write_scale_rows,
-        write_scale_mma=write_scale_mma,
-        zero_centered=zero_centered,
-        threads=threads,
-        pairwise=pairwise,
-        release_dependents=release_dependents,
-    )
-    cache_key = (
-        int(world_size),
-        int(rank),
-        str(rs_wire),
-        int(row_elems),
-        bool(has_residual),
-        bool(write_residual_out),
-        bool(write_scale_rows),
-        bool(write_scale_mma),
-        bool(zero_centered),
-        int(threads),
-        bool(pairwise),
-        bool(release_dependents),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    spec = KernelCompileSpec.from_key(
-        "comm.pcie_wire_mxfp8.rs_rmsnorm_mxfp8_ag",
-        2,
-        cache_key,
-        labels=(
-            "world_size",
-            "rank",
-            "rs_wire",
-            "row_elems",
-            "has_residual",
-            "write_residual_out",
-            "write_scale_rows",
-            "write_scale_mma",
-            "zero_centered",
-            "threads",
-            "pairwise",
-            "release_dependents",
-        ),
-    )
-    dummy_ptrs = (
-        *(
-            make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=16)
-            for _ in range(4)
-        ),
-        make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
-        *(
-            make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=16)
-            for _ in range(17)
-        ),
-    )
-    return b12x_compile(
-        launch,
-        *dummy_ptrs,
-        Float32(1e-6),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int64(0),
-        Int32(0),
-        Int32(1),
-        current_cuda_stream(),
-        compile_spec=spec,
-    )
+    with comm_target_device_context(device_index):
+        launch = _WireMxfp8RSAGLaunch(
+            world_size=world_size,
+            rank=rank,
+            rs_wire=rs_wire,
+            row_elems=row_elems,
+            has_residual=has_residual,
+            write_residual_out=write_residual_out,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=zero_centered,
+            threads=threads,
+            pairwise=pairwise,
+            release_dependents=release_dependents,
+        )
+        cache_key = (
+            int(world_size),
+            int(rank),
+            str(rs_wire),
+            int(row_elems),
+            bool(has_residual),
+            bool(write_residual_out),
+            bool(write_scale_rows),
+            bool(write_scale_mma),
+            bool(zero_centered),
+            int(threads),
+            bool(pairwise),
+            bool(launch._release_dependents),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        spec = KernelCompileSpec.from_key(
+            "comm.pcie_wire_mxfp8.rs_rmsnorm_mxfp8_ag",
+            2,
+            cache_key,
+            labels=(
+                "world_size",
+                "rank",
+                "rs_wire",
+                "row_elems",
+                "has_residual",
+                "write_residual_out",
+                "write_scale_rows",
+                "write_scale_mma",
+                "zero_centered",
+                "threads",
+                "pairwise",
+                "release_dependents",
+            ),
+        )
+        dummy_ptrs = (
+            *(
+                make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=16)
+                for _ in range(4)
+            ),
+            make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=4),
+            *(
+                make_ptr(cutlass.Uint8, 0, cute.AddressSpace.gmem, assumed_align=16)
+                for _ in range(17)
+            ),
+        )
+        return b12x_compile(
+            launch,
+            *dummy_ptrs,
+            Float32(1e-6),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int32(0),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=spec,
+        )
 
 
 def get_wire_mxfp8_rsag_launcher(
