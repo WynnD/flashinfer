@@ -109,14 +109,18 @@ def allocate_shared_buffer(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 or Ampere/Ada (SM80/SM86/SM89) with >= 2 visible CUDA devices.
+    """True on SM120/SM121 or Ampere/Ada (SM80/SM86/SM89) with CUTLASS DSL and >= 2 GPUs.
 
+    Requires ``nvidia-cutlass-dsl`` (matching ``b12x._lib.gating.has_cutlass_dsl``).
     Device programs are compiled and primed by PreparationSession before use;
     no repo-authored C++/CUDA extension or runtime nvcc build is involved.
     """
     import torch
+    from b12x._lib.gating import has_cutlass_dsl
     from ._cute_intrinsics import comm_target_capability
 
+    if not has_cutlass_dsl():
+        return False
     cap = comm_target_capability(device)
     arch_ok = cap in ((8, 0), (8, 6), (8, 9), (12, 0), (12, 1))
     return arch_ok and torch.cuda.device_count() >= 2

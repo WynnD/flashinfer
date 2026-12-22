@@ -1427,6 +1427,8 @@ def target_compute_capability(
         target_ord = offline_ord if device_ordinal is None else int(device_ordinal)
         arch_key = _DEVICE_ARCH_KEYS.get(target_ord)
         if arch_key is None and target_ord != offline_ord:
+            # Offline workers pin envar.arch and disk cache keys process-wide;
+            # keep emitted PTX aligned with that single pinned target.
             arch_key = _DEVICE_ARCH_KEYS.get(offline_ord)
         if arch_key is not None and len(arch_key) >= 2:
             cap = arch_key[1]
@@ -1444,6 +1446,8 @@ def target_compute_capability(
             try:
                 cap = torch.cuda.get_device_capability(target_ord)
             except (AssertionError, RuntimeError, TypeError, ValueError):
+                # Fall back to the pinned offline worker ordinal rather than
+                # returning None and downgrading PTX under the pinned cache key.
                 cap = torch.cuda.get_device_capability(offline_ord)
             return (int(cap[0]), int(cap[1]))
         except (AssertionError, RuntimeError, TypeError, ValueError):

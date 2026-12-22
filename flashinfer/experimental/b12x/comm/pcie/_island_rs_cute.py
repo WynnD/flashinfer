@@ -14,7 +14,7 @@ from typing import Tuple
 
 from b12x._lib.compile_plan import attach_programs
 import cuda.bindings.driver as cuda
-from ._cute_intrinsics import comm_launch_cluster
+from ._cute_intrinsics import comm_launch_cluster, comm_target_device_context
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils
@@ -2520,66 +2520,66 @@ def get_island_rs_launcher(
 ) -> Callable[..., None]:
     """Return the rank-specialized TP16 island reduce-scatter launcher."""
 
-    del device_index  # retained in the process-local cache key
-    launch = _IslandRSLaunch(
-        world_size,
-        rank,
-        threads=threads,
-        wait_nanosleep_cycles=wait_nanosleep_cycles,
-        cross_island_rsag=cross_island_rsag,
-        local_push=local_push,
-        cross_island_push=cross_island_push,
-    )
-    cache_key = (
-        int(world_size),
-        int(rank),
-        int(threads),
-        int(wait_nanosleep_cycles),
-        bool(cross_island_rsag),
-        bool(local_push),
-        bool(cross_island_push),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile", target=launch, cache_key=cache_key
-    )
-    slab_placeholder = make_ptr(
-        cutlass.Uint8,
-        256,
-        cute.AddressSpace.gmem,
-        assumed_align=256,
-    )
-    raw = b12x_compile(
-        launch,
-        *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        make_ptr(cutlass.Int64, 256, cute.AddressSpace.gmem, assumed_align=8),
-        1,
-        1,
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_rs.bf16",
-            6,
-            cache_key,
-            labels=(
-                "world_size",
-                "rank",
-                "threads",
-                "wait_nanosleep_cycles",
-                "cross_island_rsag",
-                "local_push",
-                "cross_island_push",
+    with comm_target_device_context(device_index):
+        launch = _IslandRSLaunch(
+            world_size,
+            rank,
+            threads=threads,
+            wait_nanosleep_cycles=wait_nanosleep_cycles,
+            cross_island_rsag=cross_island_rsag,
+            local_push=local_push,
+            cross_island_push=cross_island_push,
+        )
+        cache_key = (
+            int(world_size),
+            int(rank),
+            int(threads),
+            int(wait_nanosleep_cycles),
+            bool(cross_island_rsag),
+            bool(local_push),
+            bool(cross_island_push),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=launch, cache_key=cache_key
+        )
+        slab_placeholder = make_ptr(
+            cutlass.Uint8,
+            256,
+            cute.AddressSpace.gmem,
+            assumed_align=256,
+        )
+        raw = b12x_compile(
+            launch,
+            *(slab_placeholder for _ in range(_MAX_WORLD_SIZE)),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=2),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            make_ptr(cutlass.Int64, 256, cute.AddressSpace.gmem, assumed_align=8),
+            1,
+            1,
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_rs.bf16",
+                6,
+                cache_key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "threads",
+                    "wait_nanosleep_cycles",
+                    "cross_island_rsag",
+                    "local_push",
+                    "cross_island_push",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         slab_addresses: Sequence[int],
@@ -3679,35 +3679,37 @@ def get_island_norm3584_launcher(
     active_blocks: int | None = None,
     use_full: bool | None = None,
 ) -> Callable[..., None]:
-    del device_index
     default_ab = 4
     ab = min(default_ab if active_blocks is None else int(active_blocks), int(blocks))
     full = (int(rows) <= 15) if use_full is None else bool(use_full)
-    launch = _IslandV4Norm3584Launch(rank, rows, ab, use_full=full)
-    slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
-    bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    i32_ph = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
-    raw = b12x_compile(
-        launch,
-        *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        i32_ph,
-        1,
-        1,
-        1,
-        1,
-        Float32(1e-6),
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_v4_norm3584.bf16",
-            5,
-            (int(rank), int(rows), int(ab), bool(full)),
-            labels=("rank", "rows", "active_blocks", "use_full"),
-        ),
-    )
+    with comm_target_device_context(device_index):
+        launch = _IslandV4Norm3584Launch(rank, rows, ab, use_full=full)
+        slab_ph = make_ptr(
+            cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256
+        )
+        bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+        i32_ph = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
+        raw = b12x_compile(
+            launch,
+            *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            i32_ph,
+            1,
+            1,
+            1,
+            1,
+            Float32(1e-6),
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_v4_norm3584.bf16",
+                5,
+                (int(rank), int(rows), int(ab), bool(full)),
+                labels=("rank", "rows", "active_blocks", "use_full"),
+            ),
+        )
 
     def run(
         slab_addresses,
@@ -3782,38 +3784,40 @@ def get_island_resnorm7168_launcher(
     active_blocks: int | None = None,
     use_full: bool | None = None,
 ) -> Callable[..., None]:
-    del device_index
     default_ab = 4 if int(rows) <= 4 else 8
     ab = min(default_ab if active_blocks is None else int(active_blocks), int(blocks))
     full = (int(rows) <= 8) if use_full is None else bool(use_full)
-    launch = _IslandV4ResNorm7168Launch(rank, rows, ab, use_full=full)
-    slab_ph = make_ptr(cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256)
-    bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        bf_ph,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        Float32(1e-6),
-        1,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_v4_resnorm7168.bf16",
-            5,
-            (int(rank), int(rows), int(ab), bool(full)),
-            labels=("rank", "rows", "active_blocks", "use_full"),
-        ),
-    )
+    with comm_target_device_context(device_index):
+        launch = _IslandV4ResNorm7168Launch(rank, rows, ab, use_full=full)
+        slab_ph = make_ptr(
+            cutlass.Uint8, 256, cute.AddressSpace.gmem, assumed_align=256
+        )
+        bf_ph = make_ptr(cutlass.BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
+        raw = b12x_compile(
+            launch,
+            *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            Float32(1e-6),
+            1,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_v4_resnorm7168.bf16",
+                5,
+                (int(rank), int(rows), int(ab), bool(full)),
+                labels=("rank", "rows", "active_blocks", "use_full"),
+            ),
+        )
 
     def run(
         slab_addresses,

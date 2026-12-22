@@ -203,7 +203,10 @@ def test_offline_worker_survives_clear_compile_cache(monkeypatch):
 def test_pcie_is_supported_accepts_sm8x_and_sm12x_with_multi_gpu(
     monkeypatch, cuda_available
 ):
-    """Verify is_supported handles DeviceIdentity, strings, and ordinals on both CPU and CUDA hosts."""
+    """Verify is_supported handles CUTLASS DSL gating, DeviceIdentity, strings, and ordinals."""
+    from b12x._lib import gating as b12x_gating
+
+    monkeypatch.setattr(b12x_gating, "has_cutlass_dsl", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -222,6 +225,11 @@ def test_pcie_is_supported_accepts_sm8x_and_sm12x_with_multi_gpu(
     assert pcie_api.is_supported("not_a_device") is False
     assert pcie_api.is_supported(object()) is False
     assert pcie_api.is_supported(None) is cuda_available
+
+    monkeypatch.setattr(b12x_gating, "has_cutlass_dsl", lambda: False)
+    assert pcie_api.is_supported(SM86_3090) is False
+    assert pcie_api.is_supported(SM120_6000) is False
+    monkeypatch.setattr(b12x_gating, "has_cutlass_dsl", lambda: True)
 
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     assert pcie_api.is_supported(SM86_3090) is False
@@ -518,6 +526,226 @@ def test_explicit_device_index_binds_compile_target_consistently(monkeypatch):
         oneshot_mod.get_oneshot_launcher.cache_clear()
         ts_mod.get_twoshot_bf16_allreduce_launcher.cache_clear()
         wire_mod._compiled_wire_mxfp8_rsag.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_remaining_device_index_factories_bind_compile_target_consistently(monkeypatch):
+    """All device_index-taking @program_cache factories bind torch.cuda.device and target capability."""
+    from b12x.comm.pcie import _dcp_kv_gather_cute as kv_gather_mod
+    from b12x.comm.pcie import _dcp_kv_reconstruct_cute as kv_reconstruct_mod
+    from b12x.comm.pcie import _hierarchical_cute as hier_mod
+    from b12x.comm.pcie import _island_rs_cute as island_mod
+    from b12x.comm.pcie import _sm_allgather_cute as sm_ag_mod
+    from b12x.comm.pcie import _tp8_ro_fused_cute as tp8_ro_mod
+    from b12x.comm.pcie import _vocab_argmax_cute as vocab_mod
+
+    caps = {0: (8, 6), 1: (12, 0)}
+    active_cuda_device = [0]
+
+    class _FakeCudaDevice:
+        def __init__(self, idx):
+            self._idx = int(idx)
+            self._prev = None
+
+        def __enter__(self):
+            self._prev = active_cuda_device[0]
+            active_cuda_device[0] = self._idx
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            active_cuda_device[0] = self._prev
+            return False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_cuda_device[0])
+    monkeypatch.setattr(torch.cuda, "device", _FakeCudaDevice)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda dev=None: caps[active_cuda_device[0] if dev is None else int(dev)],
+    )
+
+    records: list[
+        tuple[str, int, tuple[int, int] | None, tuple[int, int, int] | None]
+    ] = []
+
+    def _make_fake_compile(tag: str):
+        def _fake(launch, *args, **kwargs):
+            del launch, args, kwargs
+            records.append(
+                (
+                    tag,
+                    active_cuda_device[0],
+                    intrinsics.comm_target_capability(None),
+                    intrinsics.comm_launch_cluster(),
+                )
+            )
+            return Mock(__b12x_programs__=())
+
+        return _fake
+
+    modules = (
+        (tp8_ro_mod, "tp8_ro"),
+        (hier_mod, "hierarchical"),
+        (island_mod, "island_rs"),
+        (vocab_mod, "vocab_argmax"),
+        (kv_gather_mod, "dcp_kv_gather"),
+        (kv_reconstruct_mod, "dcp_kv_reconstruct"),
+        (sm_ag_mod, "sm_allgather"),
+    )
+    for mod, tag in modules:
+        monkeypatch.setattr(mod, "b12x_compile", _make_fake_compile(tag))
+        monkeypatch.setattr(mod, "current_cuda_stream", lambda: 0)
+        if hasattr(mod, "raise_if_kernel_resolution_frozen"):
+            monkeypatch.setattr(
+                mod, "raise_if_kernel_resolution_frozen", lambda *a, **kw: None
+            )
+
+    factories = (
+        tp8_ro_mod.get_tp8_ro_mix7168_launcher,
+        tp8_ro_mod.get_tp8_ro_norm3584_launcher,
+        tp8_ro_mod.get_tp8_ro_resnorm7168_launcher,
+        hier_mod.get_hierarchical_launcher,
+        island_mod.get_island_rs_launcher,
+        island_mod.get_island_norm3584_launcher,
+        island_mod.get_island_resnorm7168_launcher,
+        vocab_mod.get_vocab_argmax_launcher,
+        kv_gather_mod._get_compiled_kv_gather,
+        kv_reconstruct_mod._get_compiled_dcp_kv_reconstruct,
+        sm_ag_mod._get_compiled_sm_p2p_all_gather,
+    )
+    for factory in factories:
+        factory.cache_clear()
+    try:
+        for dev_idx, expected_cap, expected_cluster in (
+            (1, (12, 0), (1, 1, 1)),
+            (0, (8, 6), None),
+        ):
+            records.clear()
+            pcie_api.get_tp8_ro_mix7168_launcher(
+                0, 1, 8, 256, "pull", False, 0, 1, 1, 0, False, False, dev_idx
+            )
+            pcie_api.get_tp8_ro_norm3584_launcher(
+                0, 1, 8, 256, "pull", False, 0, dev_idx
+            )
+            pcie_api.get_tp8_ro_resnorm7168_launcher(
+                0, 1, 8, 256, "pull", False, 0, dev_idx
+            )
+            hier_mod.get_hierarchical_launcher(9, 0, dev_idx)
+            island_mod.get_island_rs_launcher(16, 0, dev_idx)
+            island_mod.get_island_norm3584_launcher(0, 4, dev_idx)
+            island_mod.get_island_resnorm7168_launcher(0, 4, dev_idx)
+            vocab_mod.get_vocab_argmax_launcher(8, 0, dev_idx, wait_nanosleep_cycles=0)
+            kv_gather_mod._get_compiled_kv_gather(
+                4, 0, 32, 288, 256, False, True, dev_idx
+            )
+            kv_reconstruct_mod._get_compiled_dcp_kv_reconstruct(
+                4, 0, 256, False, False, dev_idx
+            )
+            sm_ag_mod._get_compiled_sm_p2p_all_gather(4, 0, 256, dev_idx)
+            assert len(records) == len(factories)
+            for tag, cuda_dev, codegen_cap, cluster in records:
+                assert cuda_dev == dev_idx, tag
+                assert codegen_cap == expected_cap, tag
+                assert cluster == expected_cluster, tag
+            assert active_cuda_device[0] == 0
+    finally:
+        for factory in factories:
+            factory.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_offline_sm86_resolve_compile_options_and_b12x_compile_arch_tagging(
+    monkeypatch, tmp_path
+):
+    """Exercise real resolve_compile_options and b12x_compile arch-key tagging for offline SM86."""
+    from b12x._lib import compile_options
+    from b12x._lib.utils.pointers import make_ptr
+    from b12x.comm.pcie._sm_allgather_cute import _MAX_PEERS, _SmP2PAllGatherLaunch
+    from cutlass.base_dsl.compiler import GPUArch
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path / "compile_cache"))
+
+    dsl_envar = CuTeDSL._get_dsl().envar
+    prev_arch = dsl_envar.arch
+    compile_options.clear_options_cache()
+    b12x_compiler.clear_compile_cache()
+    try:
+        launch = _SmP2PAllGatherLaunch(world_size=2, rank=0, threads=256)
+        u8_ptr = make_ptr(cutlass.Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+        u32_ptr = make_ptr(cutlass.Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+        spec = b12x_compiler.KernelCompileSpec.from_key(
+            "comm.pcie.sm_p2p_all_gather.test_offline_sm86",
+            1,
+            (2, 0, 256),
+            labels=("world_size", "rank", "threads"),
+        )
+        args = (
+            u8_ptr,
+            u8_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            256,
+            256,
+            1,
+            cuda.CUstream(0),
+        )
+
+        with _offline_target((8, 6), 82):
+            dsl_envar.arch = "sm_86"
+            compile_options.clear_options_cache()
+            resolved_sm86 = compile_options.resolve_compile_options(cute.compile)
+            assert resolved_sm86._compile_options.options[GPUArch].value == "sm_86"
+            assert "GPUArch=sm_86" in resolved_sm86._b12x_options_key
+
+            _, device_arch, opt_key = b12x_compiler._device_compile_cache_context(
+                resolved_sm86
+            )
+            assert device_arch == ("cuda", (8, 6), 82)
+            assert "GPUArch=sm_86" in opt_key
+
+            sm86_kwargs = {"__dsl_compile_options_key": resolved_sm86._b12x_options_key}
+            payload_sm86 = b12x_compiler._compile_disk_cache_payload(
+                resolved_sm86, launch, args, sm86_kwargs, compile_spec=spec
+            )
+            assert ("cuda", (8, 6), 82) in payload_sm86
+            assert any("GPUArch=sm_86" in str(item) for item in payload_sm86)
+            key_sm86 = b12x_compiler._build_compile_disk_cache_key(
+                resolved_sm86, launch, args, sm86_kwargs, compile_spec=spec
+            )
+
+            compiled = b12x_compiler.compile(
+                launch,
+                *args,
+                compile_spec=spec,
+            )
+            assert compiled is not None
+            assert compiled.__b12x_programs__[0].key == key_sm86
+
+            expected_obj = tmp_path / "compile_cache" / key_sm86[:2] / f"{key_sm86}.o"
+            assert expected_obj.is_file() and expected_obj.stat().st_size > 0
+
+        b12x_compiler.clear_compile_cache()
+        with _offline_target((12, 0), 188):
+            dsl_envar.arch = "sm_120a"
+            compile_options.clear_options_cache()
+            resolved_sm120 = compile_options.resolve_compile_options(cute.compile)
+            assert resolved_sm120._compile_options.options[GPUArch].value == "sm_120a"
+            assert "GPUArch=sm_120a" in resolved_sm120._b12x_options_key
+            sm120_kwargs = {
+                "__dsl_compile_options_key": resolved_sm120._b12x_options_key
+            }
+            key_sm120 = b12x_compiler._build_compile_disk_cache_key(
+                resolved_sm120, launch, args, sm120_kwargs, compile_spec=spec
+            )
+            assert key_sm120 != key_sm86
+    finally:
+        dsl_envar.arch = prev_arch
+        compile_options.clear_options_cache()
+        b12x_compiler.clear_compile_cache()
 
 
 @pytest.mark.cpu_only

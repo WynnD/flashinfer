@@ -109,28 +109,29 @@ def comm_target_capability(device: object = None) -> tuple[int, int] | None:
     return target_compute_capability(ordinal)
 
 
-def comm_target_supports_clusters(device: object = None) -> bool:
-    """Return True when the target architecture supports CTA clusters (major >= 9)."""
+def _comm_target_major_ge_9(device: object = None) -> bool:
     cap = comm_target_capability(device)
     return cap is not None and cap[0] >= 9
+
+
+def comm_target_supports_clusters(device: object = None) -> bool:
+    """Return True when the target architecture supports CTA clusters (major >= 9)."""
+    return _comm_target_major_ge_9(device)
 
 
 def comm_target_supports_pdl(device: object = None) -> bool:
     """Return True when the target architecture supports Programmatic Dependent Launch (major >= 9)."""
-    cap = comm_target_capability(device)
-    return cap is not None and cap[0] >= 9
+    return _comm_target_major_ge_9(device)
 
 
 def comm_target_supports_native_bf16x2_add(device: object = None) -> bool:
     """Return True when the target architecture supports native ``add.rn.bf16x2`` (major >= 9)."""
-    cap = comm_target_capability(device)
-    return cap is not None and cap[0] >= 9
+    return _comm_target_major_ge_9(device)
 
 
 def comm_target_supports_acquire_fence(device: object = None) -> bool:
     """Return True when the target architecture supports acquire-only PTX fences (major >= 9)."""
-    cap = comm_target_capability(device)
-    return cap is not None and cap[0] >= 9
+    return _comm_target_major_ge_9(device)
 
 
 def comm_target_supports_fp8_hw(device: object = None) -> bool:

@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 import cuda.bindings.driver as cuda
-from ._cute_intrinsics import comm_launch_cluster
+from ._cute_intrinsics import comm_launch_cluster, comm_target_device_context
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint8, Uint32
@@ -724,67 +724,67 @@ def _get_compiled_kv_gather(
     device_index: int = 0,
 ) -> Callable:
     """Compile and retain one Contiguous Per-Rank Packed DCP NVFP4 KV gather launcher."""
-    del device_index  # keep device-local program handles distinct in @program_cache
-    launch = _DCPKVGatherLaunch(
-        world_size=world_size,
-        rank=rank,
-        topk=topk,
-        record_bytes=record_bytes,
-        threads=threads,
-        has_request_ids=has_request_ids,
-        write_scratch_indices=write_scratch_indices,
-    )
-    key = (
-        int(world_size),
-        int(rank),
-        int(topk),
-        int(record_bytes),
-        int(threads),
-        bool(has_request_ids),
-        bool(write_scratch_indices),
-    )
-    raise_if_kernel_resolution_frozen(
-        "cute.compile",
-        target=launch,
-        cache_key=key,
-    )
-    u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
-    u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
-    raw = b12x_compile(
-        launch,
-        u32_ptr,
-        u8_ptr,
-        u32_ptr,
-        u32_ptr,
-        u32_ptr,
-        *(u8_ptr for _ in range(_MAX_PEERS)),
-        *(u32_ptr for _ in range(_MAX_PEERS)),
-        1,
-        16,
-        128,
-        1,
-        1,
-        1,
-        128 * record_bytes,
-        1,
-        1,
-        0,
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.dcp_kv_gather.sender_push",
-            4,
-            key,
-            labels=(
-                "world_size",
-                "rank",
-                "topk",
-                "record_bytes",
-                "threads",
-                "has_request_ids",
-                "write_scratch_indices",
+    with comm_target_device_context(device_index):
+        launch = _DCPKVGatherLaunch(
+            world_size=world_size,
+            rank=rank,
+            topk=topk,
+            record_bytes=record_bytes,
+            threads=threads,
+            has_request_ids=has_request_ids,
+            write_scratch_indices=write_scratch_indices,
+        )
+        key = (
+            int(world_size),
+            int(rank),
+            int(topk),
+            int(record_bytes),
+            int(threads),
+            bool(has_request_ids),
+            bool(write_scratch_indices),
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile",
+            target=launch,
+            cache_key=key,
+        )
+        u32_ptr = make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4)
+        u8_ptr = make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16)
+        raw = b12x_compile(
+            launch,
+            u32_ptr,
+            u8_ptr,
+            u32_ptr,
+            u32_ptr,
+            u32_ptr,
+            *(u8_ptr for _ in range(_MAX_PEERS)),
+            *(u32_ptr for _ in range(_MAX_PEERS)),
+            1,
+            16,
+            128,
+            1,
+            1,
+            1,
+            128 * record_bytes,
+            1,
+            1,
+            0,
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.dcp_kv_gather.sender_push",
+                4,
+                key,
+                labels=(
+                    "world_size",
+                    "rank",
+                    "topk",
+                    "record_bytes",
+                    "threads",
+                    "has_request_ids",
+                    "write_scratch_indices",
+                ),
             ),
-        ),
-    )
+        )
 
     def run(
         global_indices_ptr: int,
