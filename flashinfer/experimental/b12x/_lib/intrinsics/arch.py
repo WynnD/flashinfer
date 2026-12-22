@@ -83,24 +83,33 @@ def _extract_capability_attr(device: object) -> tuple[int, int] | None:
     return None
 
 
-def _offline_target_capability(ordinal: int | None = None) -> tuple[int, int] | None:
-    """Inspect an active offline compile target without importing ``_lib.compiler``."""
+def _offline_target_capability(
+    ordinal: int | None = None,
+) -> tuple[bool, tuple[int, int] | None]:
+    """Inspect an active offline compile target without importing ``_lib.compiler``.
+
+    Returns ``(is_offline_active, capability)``. When an offline compile target
+    is active, callers must not fall through to live ``torch.cuda`` probing on
+    an ordinal miss.
+    """
     compiler = sys.modules.get("b12x._lib.compiler") or sys.modules.get(
         "flashinfer.experimental.b12x._lib.compiler"
     )
     if compiler is None:
-        return None
+        return (False, None)
     offline_ordinal = getattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
     if offline_ordinal is None:
-        return None
+        return (False, None)
     target_ordinal = int(offline_ordinal) if ordinal is None else int(ordinal)
     arch_keys = getattr(compiler, "_DEVICE_ARCH_KEYS", None)
     if not isinstance(arch_keys, dict):
-        return None
+        return (True, None)
     arch_key = arch_keys.get(target_ordinal)
+    if arch_key is None and target_ordinal != int(offline_ordinal):
+        arch_key = arch_keys.get(int(offline_ordinal))
     if arch_key is not None and len(arch_key) >= 2:
-        return _valid_capability(arch_key[1])
-    return None
+        return (True, _valid_capability(arch_key[1]))
+    return (True, None)
 
 
 def target_compute_capability(device: object = None) -> tuple[int, int] | None:
@@ -136,9 +145,9 @@ def target_compute_capability(device: object = None) -> tuple[int, int] | None:
                 return target_compute_capability(None)
         else:
             return None
-        offline = _offline_target_capability(ordinal)
-        if offline is not None:
-            return offline
+        offline_active, offline_cap = _offline_target_capability(ordinal)
+        if offline_active:
+            return offline_cap
         try:
             if not torch.cuda.is_available():
                 return None
@@ -150,9 +159,9 @@ def target_compute_capability(device: object = None) -> tuple[int, int] | None:
     active = _ACTIVE_COMPILE_CAPABILITY.get()
     if active is not _UNSET:
         return active if isinstance(active, tuple) else None
-    offline = _offline_target_capability(None)
-    if offline is not None:
-        return offline
+    offline_active, offline_cap = _offline_target_capability(None)
+    if offline_active:
+        return offline_cap
     try:
         if not torch.cuda.is_available():
             return None

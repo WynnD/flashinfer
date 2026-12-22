@@ -2943,7 +2943,7 @@ def _run_paged_tiled_logits_kernel_common(
     )
     from b12x._lib.intrinsics.arch import supports_pdl as _supports_pdl
 
-    if not _supports_pdl(device_index):
+    if not _supports_pdl(q_fp8.device):
         from b12x.attention.dsa_indexer._sm80_scorer import Sm80PagedSupertileKernel
 
         shared_pt = (

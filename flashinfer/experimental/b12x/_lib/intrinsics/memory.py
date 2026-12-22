@@ -2045,7 +2045,11 @@ def ld_global_nc_noalloc_evict_first_v4_u32(
 def ld_global_nc_noalloc_evict_first_v8_b32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
-    """Load 256 bits via the read-only path with L1::no_allocate and L2::evict_first."""
+    """Load 256 bits via the read-only path with L1::no_allocate and L2::evict_first.
+
+    Below SM100, falls back to two 128-bit ``v4`` loads with ``L1::no_allocate``
+    only (inline ``.L2::evict_first`` on ``ld.global`` requires SM100+/PTX 8.8+).
+    """
     if not supports_v8_global_load():
         res_lo = llvm.inline_asm(
             llvm.StructType.get_literal([T.i32()] * 4),

@@ -62,9 +62,10 @@ def _meta(query):
 
 
 @program_cache(scope="preparation")
-def compile_pool(payload, ordinal):
+def compile_pool(payload, ordinal, store_u8: bool | None = None):
     query = PoolQuery(**dict(payload))
-    store_u8 = not supports_native_fp8(ordinal)
+    if store_u8 is None:
+        store_u8 = not supports_native_fp8(ordinal)
     bf16 = _Pointer(torch.bfloat16)
     fp8 = _Pointer(torch.uint8 if store_u8 else torch.float8_e4m3fn)
     fp32 = _Pointer(torch.float32)
@@ -298,6 +299,21 @@ class _State:
             )
 
 
+def _resolve_store_u8(detected) -> bool:
+    return not supports_native_fp8(
+        detected.identity if detected.identity is not None else detected.ordinal
+    )
+
+
+def _materialize_state(query, payload, detected):
+    store_u8 = _resolve_store_u8(detected)
+    return _State(
+        query,
+        load_programs(compile_pool(payload, detected.ordinal, store_u8=store_u8)),
+        store_u8=store_u8,
+    )
+
+
 def _plan(query, device):
     payload = _CONTRACT.encode_query(query)
     return Plan(
@@ -309,15 +325,12 @@ def _plan(query, device):
                 "b12x.attention.dsa_indexer.glm_pool:compile_pool",
                 payload,
                 CompileJob.DEVICE_ORDINAL,
+                store_u8=_resolve_store_u8(detected),
             ),
         ),
         _memory_requirements=lambda config, detected: MemoryRequirements(),
-        _materialize=lambda selection, detected: _State(
-            query,
-            load_programs(compile_pool(payload, detected.ordinal)),
-            store_u8=not supports_native_fp8(
-                detected.identity if detected.identity is not None else detected.ordinal
-            ),
+        _materialize=lambda selection, detected: _materialize_state(
+            query, payload, detected
         ),
         _device=device,
     )

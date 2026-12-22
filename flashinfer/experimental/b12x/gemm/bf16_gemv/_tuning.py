@@ -189,7 +189,11 @@ def _torch_eligible(query):
 
 
 def _device_supports_tma(device) -> bool:
-    cap = _device_compute_capability(device)
+    if device is None:
+        return True
+    from b12x._lib.intrinsics.arch import target_compute_capability
+
+    cap = target_compute_capability(device)
     return cap is None or cap[0] >= 9
 
 
@@ -379,7 +383,7 @@ def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
 
 
 def _sm121_dense_prefill_default(
-    query, sm121: bool, weight_bytes: int
+    query, sm121: bool, weight_bytes: int, device=None
 ) -> GemvConfig | None:
     """On SM121 (48 SMs, 24 MiB L2, LPDDR5X), DRAM-bound M=17..256 BF16
     projections beat cuBLAS through Bf16PrefillKernel:
@@ -388,7 +392,7 @@ def _sm121_dense_prefill_default(
     - 8 MiB <= weight_bytes < 32 MiB (1024 <= N <= 8192, K >= 1024, M=17..192):
       default prefill_tile=None enables evict-first streaming below the 32 MiB
       explicit-tile threshold."""
-    if not (sm121 and _prefill_eligible(query) and query.in_features >= 1024):
+    if not (sm121 and _prefill_eligible(query, device) and query.in_features >= 1024):
         return None
     if (
         weight_bytes >= (32 << 20)
@@ -593,7 +597,7 @@ def default_config(query, device):
             )
             return GemvConfig(backend="prefill", prefill_tile=opt_tile)
         return GemvConfig(backend="prefill", prefill_tile=None)
-    sm121_prefill_cfg = _sm121_dense_prefill_default(query, sm121, weight_bytes)
+    sm121_prefill_cfg = _sm121_dense_prefill_default(query, sm121, weight_bytes, device)
     if sm121_prefill_cfg is not None:
         return sm121_prefill_cfg
     # On SM121 (48 SMs), single-launch TC-GEMV beats 2-kernel cuBLASLt on

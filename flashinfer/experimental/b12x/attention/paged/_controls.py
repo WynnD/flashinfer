@@ -88,8 +88,9 @@ def use_selected_forward_fp8(
     if device is not None:
         from b12x._lib.intrinsics.arch import target_compute_capability
 
+        # _FP8SelectedPositionPagedForwardKernel emits SM120 MXFP8 block-scaled MMA.
         cap = target_compute_capability(device)
-        if cap is not None and cap < (8, 9):
+        if cap is not None and cap < (12, 0):
             return False
     return (
         paged_control("B12X_SELECTED_FORWARD_FP8", "0") == "1"

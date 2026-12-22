@@ -5,7 +5,11 @@ from __future__ import annotations
 import ast
 from contextlib import nullcontext
 import inspect
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -115,6 +119,31 @@ def test_explicit_device_does_not_probe_ambient_current_device(
     assert arch_mod.target_compute_capability("cpu") is None
     assert arch_mod.target_compute_capability("meta") is None
     assert arch_mod.target_compute_capability(-1) is None
+
+
+def test_offline_target_ordinal_miss_does_not_probe_live_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(*_args, **_kwargs):
+        raise AssertionError(
+            "must not probe live torch.cuda while offline target is active"
+        )
+
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 1)
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {1: ("cuda", (12, 0), 170)})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", _boom)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _boom)
+
+    assert arch_mod.target_compute_capability(1) == (12, 0)
+    assert arch_mod.target_compute_capability(torch.device("cuda", 1)) == (12, 0)
+    assert arch_mod.target_compute_capability(torch.device("cuda")) == (12, 0)
+    assert arch_mod.target_compute_capability(None) == (12, 0)
+    assert arch_mod.target_compute_capability(0) == (12, 0)
+    assert arch_mod.target_compute_capability(torch.device("cuda", 0)) == (12, 0)
+    assert arch_mod.target_compute_capability("cpu") is None
+    assert arch_mod.supports_pdl(torch.device("cuda")) is True
+    assert arch_mod.supports_pdl(0) is True
 
 
 def test_call_cute_compile_binds_compile_target_capability(
@@ -451,6 +480,58 @@ def test_glm_pool_state_update_matches_warmed_store_u8_signature(
     assert args[-1] is store_u8
 
 
+@pytest.mark.parametrize(
+    "identity_cap,live_ordinal_cap,expected_u8",
+    [
+        ((8, 6), (12, 0), True),
+        ((12, 0), (8, 6), False),
+    ],
+)
+def test_glm_pool_plan_and_materialize_share_single_store_u8_source(
+    monkeypatch: pytest.MonkeyPatch,
+    identity_cap: tuple[int, int],
+    live_ordinal_cap: tuple[int, int],
+    expected_u8: bool,
+) -> None:
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda _ord: live_ordinal_cap
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: nullcontext())
+
+    recorded: list[tuple[torch.dtype, bool]] = []
+
+    def _fake_warmup(*args, **_kwargs):
+        recorded.append((args[1].dtype, args[-1]))
+        return SimpleNamespace(name="quantize")
+
+    monkeypatch.setattr(
+        glm_kernels, "_fwht_quant_kernel", SimpleNamespace(warmup=_fake_warmup)
+    )
+    monkeypatch.setattr(glm_pool, "load_programs", lambda programs: programs)
+
+    query = glm_pool.PoolQuery(mode="quantize", rows=8, hadamard=True)
+    plan = glm_pool._plan(query, torch.device("cuda", 0))
+    detected = DetectedDevice(
+        ordinal=0,
+        identity=DeviceIdentity(
+            vendor="nvidia",
+            compute_capability=identity_cap,
+            sm_count=82,
+            product_name="synthetic",
+        ),
+    )
+
+    (job,) = plan._compile_jobs(None, detected)
+    assert dict(job.kwargs)["store_u8"] is expected_u8
+
+    state = plan._materialize(None, detected)
+    expected_dtype = torch.uint8 if expected_u8 else torch.float8_e4m3fn
+    assert state.store_u8 is expected_u8
+    assert recorded == [(expected_dtype, expected_u8)]
+
+
 # =============================================================================
 # 5. Blocker 3 & Should Fix 1 regression: DSA indexer cache key & SM8x/SM89 routing
 # =============================================================================
@@ -474,6 +555,9 @@ def test_sm80_scorer_init_and_cache_key_separates_shared_pt(
 
     monkeypatch.setattr(arch_mod, "supports_pdl", _fake_supports_pdl)
     monkeypatch.setattr(dsa_kernel, "compile_only_launches_enabled", lambda: True)
+    monkeypatch.setattr(
+        dsa_kernel, "_needs_paged_index_k_scalar_load", lambda *_a, **_kw: False
+    )
     monkeypatch.setattr(dsa_kernel, "current_cuda_stream", lambda: 0)
     monkeypatch.setattr(dsa_kernel, "_to_kernel_tensor", lambda t, *_a, **_kw: t)
     monkeypatch.setattr(dsa_kernel, "_resolve_dsa_persistent_ctas", lambda **_kw: 82)
@@ -513,13 +597,78 @@ def test_sm80_scorer_init_and_cache_key_separates_shared_pt(
                 stream_scorer=True,
             )
 
-    assert seen_pdl_devices == [1, 1]
+    assert seen_pdl_devices == [dev, dev]
     assert len(seen_specs) == 2
     (k0, spec0), (k1, spec1) = seen_specs
     assert isinstance(k0, Sm80PagedSupertileKernel) and k0.shared_pt is True
     assert isinstance(k1, Sm80PagedSupertileKernel) and k1.shared_pt is False
     assert spec0.hash_key != spec1.hash_key
     assert spec0.json_key != spec1.json_key
+
+
+def test_dsa_indexer_unindexed_cuda_device_respects_nonzero_offline_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 1)
+    monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {1: ("cuda", (12, 0), 170)})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("must not probe live CUDA")
+        ),
+    )
+    monkeypatch.setattr(dsa_kernel, "compile_only_launches_enabled", lambda: True)
+    monkeypatch.setattr(
+        dsa_kernel, "_needs_paged_index_k_scalar_load", lambda *_a, **_kw: False
+    )
+    monkeypatch.setattr(dsa_kernel, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(dsa_kernel, "_to_kernel_tensor", lambda t, *_a, **_kw: t)
+    monkeypatch.setattr(dsa_kernel, "_resolve_dsa_persistent_ctas", lambda **_kw: 170)
+    monkeypatch.setattr(dsa_kernel, "_resolve_stream_scorer_ctas", lambda **_kw: 170)
+    seen_kernels: list[object] = []
+    monkeypatch.setattr(
+        dsa_kernel,
+        "_build_dsa_paged_stream_supertile_kernel",
+        lambda *_a, **_kw: SimpleNamespace(kind="sm120_stream_supertile"),
+    )
+    monkeypatch.setattr(
+        dsa_kernel,
+        "b12x_launch",
+        lambda kernel, **_kw: seen_kernels.append(kernel),
+    )
+
+    with FakeTensorMode():
+        dev = torch.device("cuda")
+        assert dev.index is None
+        q_fp8 = torch.empty((8, 16, 128), dtype=torch.float8_e4m3fn, device=dev)
+        weights = torch.empty((8, 16), dtype=torch.float32, device=dev)
+        index_k_cache = torch.empty((16, 64 * 132), dtype=torch.uint8, device=dev)
+        seqlens = torch.empty((8,), dtype=torch.int32, device=dev)
+        tile_logits = torch.empty((16 * 1024,), dtype=torch.float32, device=dev)
+        pt_shared = torch.empty((1, 16), dtype=torch.int32, device=dev)
+
+        dsa_kernel._run_paged_tiled_logits_kernel_common(
+            q_fp8=q_fp8,
+            weights=weights,
+            index_k_cache=index_k_cache,
+            real_page_table=pt_shared,
+            seqlens_per_query=seqlens,
+            active_width=None,
+            tile_logits=tile_logits,
+            page_size=64,
+            tile_block_q=16,
+            tile_block_k=512,
+            preinitialize_tile_logits=False,
+            output_width_tokens=1024,
+            supertile=True,
+            stream_scorer=True,
+        )
+
+    assert len(seen_kernels) == 1
+    assert not isinstance(seen_kernels[0], Sm80PagedSupertileKernel)
+    assert getattr(seen_kernels[0], "kind", None) == "sm120_stream_supertile"
 
 
 def test_dsa_indexer_route_resolution_sm86_vs_sm89() -> None:
@@ -593,7 +742,9 @@ def test_dsa_indexer_route_resolution_sm86_vs_sm89() -> None:
 # =============================================================================
 
 
-def test_bf16_gemv_disables_tma_prefill_on_sm86() -> None:
+def test_bf16_gemv_disables_tma_prefill_on_sm86(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sm86_device = DeviceIdentity(
         vendor="nvidia",
         compute_capability=(8, 6),
@@ -620,6 +771,21 @@ def test_bf16_gemv_disables_tma_prefill_on_sm86() -> None:
 
     assert bf16_tuning._prefill_eligible(query, sm86_device) is False
     assert bf16_tuning._prefill_eligible(query, sm120_device) is True
+    assert bf16_tuning._prefill_eligible(query, None) is True
+
+    monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda ordinal: (8, 6) if ordinal == 1 else (12, 0),
+    )
+    assert bf16_tuning._device_supports_tma(1) is False
+    assert bf16_tuning._device_supports_tma(torch.device("cuda", 1)) is False
+    assert bf16_tuning._device_supports_tma(0) is True
+    assert bf16_tuning._device_supports_tma(torch.device("cuda", 0)) is True
+    assert bf16_tuning._device_supports_tma(None) is True
+
     with pytest.raises(ValueError, match="ineligible"):
         bf16_tuning.validate_config(
             query, bf16_tuning.GemvConfig(backend="prefill"), sm86_device
@@ -650,13 +816,28 @@ def test_use_selected_forward_fp8_respects_explicit_device(
         sm_count=128,
         product_name="RTX 4090",
     )
+    sm90 = DeviceIdentity(
+        vendor="nvidia", compute_capability=(9, 0), sm_count=132, product_name="H100"
+    )
+    sm100 = DeviceIdentity(
+        vendor="nvidia", compute_capability=(10, 0), sm_count=148, product_name="B200"
+    )
     sm120 = DeviceIdentity(
-        vendor="nvidia", compute_capability=(12, 0), sm_count=170, product_name="B200"
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=170,
+        product_name="RTX PRO 6000",
+    )
+    sm121 = DeviceIdentity(
+        vendor="nvidia", compute_capability=(12, 1), sm_count=48, product_name="GB10"
     )
     common = dict(fp8_kv=True, head_dim=256, q_heads=16, kv_heads=1, enabled=True)
     assert paged_controls.use_selected_forward_fp8(**common, device=sm86) is False
-    assert paged_controls.use_selected_forward_fp8(**common, device=sm89) is True
+    assert paged_controls.use_selected_forward_fp8(**common, device=sm89) is False
+    assert paged_controls.use_selected_forward_fp8(**common, device=sm90) is False
+    assert paged_controls.use_selected_forward_fp8(**common, device=sm100) is False
     assert paged_controls.use_selected_forward_fp8(**common, device=sm120) is True
+    assert paged_controls.use_selected_forward_fp8(**common, device=sm121) is True
     assert paged_controls.use_selected_forward_fp8(**common, device=None) is True
 
 
@@ -756,3 +937,200 @@ def test_software_fp8_encode_and_decode_bit_exact_cpu() -> None:
     assert torch.equal(decoded_u16[:-1], expected_u16[:-1])
     assert int(decoded_u16[0xFF].item()) == 0xFFC0
     assert torch.isnan(decoded_u16[0xFF].to(torch.uint16).view(torch.bfloat16))
+
+
+# =============================================================================
+# 8. Offline CuTe-DSL & Triton compilation (real PTX/cubin emission on CPU)
+# =============================================================================
+
+_OFFLINE_COMPILE_WORKER = r"""
+import json
+import multiprocessing
+import os
+import sys
+from dataclasses import dataclass
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+cfg = json.loads(sys.argv[1])
+arch = tuple(cfg["arch"])
+
+from b12x._lib import compile_pool, compiler
+from b12x._lib.compile_plan import compile_only_launches
+
+compile_pool._initialize_worker(
+    0,
+    arch,
+    "00000000-0000-0000-0000-000000000000",
+    f"Offline SM{arch[0]}{arch[1]}",
+    cfg["sm_count"],
+    cfg["smem"],
+    cfg["smem"],
+    multiprocessing.get_context("spawn").Array("q", (0, 0)),
+)
+compiler._OFFLINE_CUTE_NO_JIT = True
+
+@dataclass(frozen=True)
+class _Ptr:
+    dtype: torch.dtype
+    def data_ptr(self):
+        return 16
+
+out = {}
+
+if cfg["check_sm86_suite"]:
+    from b12x.attention.dsa_indexer import glm_pool, kernel as dsa_kernel
+    from b12x.attention.qsa import _fp8_block128_kv as qsa_kv
+
+    # 1. Sm80PagedSupertileKernel (shared_pt=True and False)
+    for shared_pt in (True, False):
+        with FakeTensorMode(), compile_only_launches():
+            dev = torch.device("cuda", 0)
+            rows = 16
+            q_fp8 = torch.empty((rows, 16, 128), dtype=torch.float8_e4m3fn, device=dev)
+            weights = torch.empty((rows, 16), dtype=torch.float32, device=dev)
+            index_k_cache = torch.empty((16, 64 * 132), dtype=torch.uint8, device=dev)
+            seqlens = torch.empty((rows,), dtype=torch.int32, device=dev)
+            active_width = torch.empty((1,), dtype=torch.int32, device=dev)
+            tile_logits = torch.empty((16 * 1024,), dtype=torch.float32, device=dev)
+            pt = torch.empty((1 if shared_pt else rows, 16), dtype=torch.int32, device=dev)
+            dsa_kernel._run_paged_tiled_logits_kernel_common(
+                q_fp8=q_fp8,
+                weights=weights,
+                index_k_cache=index_k_cache,
+                real_page_table=pt,
+                seqlens_per_query=seqlens,
+                active_width=active_width,
+                tile_logits=tile_logits,
+                page_size=64,
+                tile_block_q=16,
+                tile_block_k=512,
+                preinitialize_tile_logits=False,
+                output_width_tokens=1024,
+                supertile=True,
+                stream_scorer=True,
+            )
+
+    # 2. GLM pool Triton kernels with store_u8=True
+    glm_cubins = {}
+    for mode in ("quantize", "decode", "prefill"):
+        q = glm_pool.PoolQuery(
+            mode=mode,
+            rows=16,
+            requests=2 if mode != "quantize" else 0,
+            strides=(64 * 132, 2 * 4 * 128, 4 * 128, 128, 128, 128, 128)
+            if mode != "quantize"
+            else (),
+        )
+        payload = glm_pool._CONTRACT.encode_query(q)
+        progs = glm_pool.compile_pool(payload, 0, store_u8=True)
+        glm_cubins[mode] = sum(len(p.asm.get("cubin", b"")) for p in progs)
+    out["glm_cubins"] = glm_cubins
+
+    # 3. QSA FP8 block128 KV writer with SOFTWARE_FP8=True
+    with FakeTensorMode():
+        dev = torch.device("cuda", 0)
+        key = torch.empty((16, 4, 256), dtype=torch.bfloat16, device=dev)
+        value = torch.empty((16, 4, 256), dtype=torch.bfloat16, device=dev)
+        k_cache = torch.empty((4, 64, 4, 256), dtype=torch.float8_e4m3fn, device=dev)
+        v_cache = torch.empty((4, 64, 4, 256), dtype=torch.float8_e4m3fn, device=dev)
+        k_scales = torch.empty((4, 64, 4, 2), dtype=torch.float32, device=dev)
+        v_scales = torch.empty((4, 64, 4, 2), dtype=torch.float32, device=dev)
+        slots = torch.empty((16,), dtype=torch.int64, device=dev)
+        grid, args, kwargs = qsa_kv._kernel_args(
+            key, value, k_cache, v_cache, k_scales, v_scales, slots, 1e-12
+        )
+    assert kwargs["SOFTWARE_FP8"] is True
+    warm_args = tuple(_Ptr(a.dtype) if isinstance(a, torch.Tensor) else a for a in args)
+    compiled_kv = qsa_kv._write_fp8_block128_kv_kernel.warmup(*warm_args, **kwargs, grid=grid)
+    out["qsa_kv_cubin"] = len(compiled_kv.asm.get("cubin", b""))
+
+# 4. Selected-forward FP8 block128 (must disable SM120 MXFP8 MMA on < SM120)
+from b12x.attention.paged import _selected_forward as sf
+
+with FakeTensorMode():
+    dev = torch.device("cuda", 0)
+    q = torch.empty((2, 16, 256), dtype=torch.bfloat16, device=dev)
+    kc = torch.empty((8, 64, 1, 256), dtype=torch.float8_e4m3fn, device=dev)
+    vc = torch.empty((8, 64, 1, 256), dtype=torch.float8_e4m3fn, device=dev)
+    ks = torch.empty((8, 64, 1, 2), dtype=torch.float32, device=dev)
+    vs = torch.empty((8, 64, 1, 2), dtype=torch.float32, device=dev)
+    req = torch.empty((2,), dtype=torch.int32, device=dev)
+    key, _fn = sf._compile(
+        query=q,
+        key_cache=kc,
+        value_cache=vc,
+        request_ids=req,
+        direct_output=True,
+        return_lse=False,
+        kv_warps=2,
+        selected_forward_fp8=True,
+        selection_width=2048,
+        key_scales=ks,
+        value_scales=vs,
+    )
+out["selected_forward_use_fp8_tc"] = key[-3]
+
+cache_root = os.environ["B12X_COMPILE_CACHE_DIR"]
+o_files = []
+for root, _, filenames in os.walk(cache_root):
+    for fn in filenames:
+        if fn.endswith(".o"):
+            o_files.append(os.path.getsize(os.path.join(root, fn)))
+out["cute_o_sizes"] = sorted(o_files)
+print(json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize(
+    "arch,sm_count,check_sm86_suite,expected_o_count",
+    [
+        ((8, 6), 82, True, 3),
+        ((8, 9), 128, False, 1),
+    ],
+)
+def test_offline_compilation_emits_cubins_without_live_gpu(
+    tmp_path: Path,
+    arch: tuple[int, int],
+    sm_count: int,
+    check_sm86_suite: bool,
+    expected_o_count: int,
+) -> None:
+    """Compile SM86/SM89 kernels end-to-end offline (CuTe + Triton -> cubin) with no GPU."""
+    pytest.importorskip("triton")
+    pytest.importorskip("cutlass")
+
+    b12x_cache = tmp_path / "b12x_cache"
+    triton_cache = tmp_path / "triton_cache"
+    b12x_cache.mkdir()
+    triton_cache.mkdir()
+
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["B12X_COMPILE_CACHE_DIR"] = str(b12x_cache)
+    env["TRITON_CACHE_DIR"] = str(triton_cache)
+    env["CUTE_DSL_ARCH"] = f"sm_{arch[0]}{arch[1]}"
+
+    payload = json.dumps(
+        {
+            "arch": list(arch),
+            "sm_count": sm_count,
+            "smem": 101376,
+            "check_sm86_suite": check_sm86_suite,
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", _OFFLINE_COMPILE_WORKER, payload],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["selected_forward_use_fp8_tc"] is False
+    assert len(result["cute_o_sizes"]) == expected_o_count
+    assert all(size > 0 for size in result["cute_o_sizes"])
+    if check_sm86_suite:
+        assert all(sz > 0 for sz in result["glm_cubins"].values())
+        assert result["qsa_kv_cubin"] > 0
