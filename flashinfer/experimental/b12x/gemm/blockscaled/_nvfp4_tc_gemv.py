@@ -1198,8 +1198,16 @@ class NVFP4MultiRowTCGemvKernel:
             raise ValueError("MXFP4 TC-GEMV does not support alpha_reciprocal")
         # SM8x (Ampere/Ada) has no programmatic dependent launch or cluster DSMEM.
         self.sm8x = bool(sm8x)
-        self.use_pdl = bool(use_pdl) and not self.sm8x
-        self.use_dsmem = bool(use_dsmem) and not self.sm8x
+        if self.sm8x and bool(use_pdl):
+            raise ValueError(
+                "Programmatic dependent launch (use_pdl=True) is not supported on SM8x"
+            )
+        if self.sm8x and bool(use_dsmem):
+            raise ValueError(
+                "DSMEM cluster split-K (use_dsmem=True) is not supported on SM8x"
+            )
+        self.use_pdl = bool(use_pdl)
+        self.use_dsmem = bool(use_dsmem)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -3566,10 +3574,18 @@ def _compile_nvfp4_tc_gemv_cached(
     )
     alpha_reciprocal = bool(alpha_reciprocal)
     sm8x = is_sm8x_target(ordinal)
-    use_pdl = bool(use_pdl) and not sm8x
+    if sm8x and bool(use_pdl):
+        raise ValueError(
+            f"Programmatic dependent launch (use_pdl=True) is not supported on SM8x device {ordinal}"
+        )
+    if sm8x and bool(use_dsmem):
+        raise ValueError(
+            f"DSMEM cluster split-K (split_k={split_k}) is not supported on SM8x device {ordinal}"
+        )
+    use_pdl = bool(use_pdl)
     evict_ck128 = bool(evict_ck128)
     pipeline_x = bool(pipeline_x)
-    use_dsmem = bool(use_dsmem) and not sm8x
+    use_dsmem = bool(use_dsmem)
     recipe = str(recipe)
     kernel = NVFP4MultiRowTCGemvKernel(
         n,
@@ -3795,7 +3811,10 @@ def compile_nvfp4_tc_gemv(
 ):
     sm8x = is_sm8x_target(ordinal)
     if sm8x:
-        # SM8x has neither programmatic dependent launch nor cluster DSMEM.
+        if use_pdl is True:
+            raise ValueError(
+                f"Programmatic dependent launch (use_pdl=True) is not supported on SM8x device {ordinal}"
+            )
         resolved_pdl = False
     else:
         resolved_pdl = (
@@ -3829,6 +3848,10 @@ def compile_nvfp4_tc_gemv(
     resolved_pipeline_x = False if pipeline_x is None else bool(pipeline_x)
     auto_dsmem = use_dsmem is None
     if sm8x:
+        if use_dsmem is True:
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on SM8x device {ordinal}"
+            )
         resolved_dsmem = False
     elif auto_dsmem:
         resolved_dsmem = _nvfp4_tc_gemv_auto_dsmem(

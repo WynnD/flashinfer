@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int64, Uint32
+from cutlass import Float32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -39,7 +39,7 @@ from b12x._lib.compiler import _device_arch_key
 def is_sm8x_target(ordinal: int | None = None) -> bool:
     """Return True when the compile target for ``ordinal`` is SM80/SM86/SM89."""
     arch = _device_arch_key(ordinal)
-    return arch is not None and arch[1][0] == 8
+    return arch is not None and arch[1] in ((8, 0), (8, 6), (8, 9))
 
 
 class _PtxBlock:
@@ -66,6 +66,7 @@ class _PtxBlock:
 
 
 _F32_2_POW_120 = "0f7B800000"  # 2**120 (exponent field 247)
+_F32_2_POW_119 = "0f7B000000"  # 2**119 = 0.5 * 2**120 (for 2*e2m1 half-scale)
 _F32_NAN = "0x7FC00000"
 
 
@@ -88,8 +89,15 @@ def _emit_ue8m0_dup(b: _PtxBlock, dst: str, src: str) -> None:
     b.emit(f"or.b32 {dst}, {x}, {t}")
 
 
-def _emit_e4m3_to_f32(b: _PtxBlock, dst_f32: str, src: str, shift: int) -> None:
-    """dst_f32 = exact FP32 value of the E4M3 byte at bit ``shift`` of ``src``."""
+def _emit_e4m3_to_f32(
+    b: _PtxBlock,
+    dst_f32: str,
+    src: str,
+    shift: int,
+    *,
+    scale_f32: str = _F32_2_POW_120,
+) -> None:
+    """dst_f32 = exact FP32 value (optionally scaled) of the E4M3 byte at ``shift``."""
     byte, m, x = b.reg("b32"), b.reg("b32"), b.reg("b32")
     f = b.reg("f32")
     p = b.reg("pred")
@@ -100,7 +108,7 @@ def _emit_e4m3_to_f32(b: _PtxBlock, dst_f32: str, src: str, shift: int) -> None:
     b.emit(f"and.b32 {m}, {byte}, 0x7f")
     b.emit(f"shl.b32 {x}, {m}, 20")
     b.emit(f"mov.b32 {f}, {x}")
-    b.emit(f"mul.rn.f32 {f}, {f}, {_F32_2_POW_120}")
+    b.emit(f"mul.rn.f32 {f}, {f}, {scale_f32}")
     b.emit(f"setp.eq.u32 {p}, {m}, 0x7f")
     b.emit(f"@{p} mov.b32 {f}, {_F32_NAN}")
     b.emit(f"and.b32 {x}, {byte}, 0x80")
@@ -122,7 +130,72 @@ def _emit_bf16x2_scale_halves(b: _PtxBlock, src: str) -> tuple[str, str]:
 
 
 def _outputs(n: int) -> str:
-    return ",".join(["=r"] * n)
+    # Mark every output early-clobber so multi-output blocks that write $0..
+    # while inputs remain live can never alias an output register with an input.
+    return ",".join(["=&r"] * n)
+
+
+def _ue8m0_half_to_f32_asm() -> str:
+    """Exact ``0.5 * 2**(e - 127)`` for UE8M0 byte ``$1`` (0 -> 2**-128, 255 -> NaN)."""
+    b = _PtxBlock()
+    pz, pn = b.reg("pred"), b.reg("pred")
+    e, bits = b.reg("b32"), b.reg("b32")
+    f = b.reg("f32")
+    b.emit(f"and.b32 {e}, $1, 0xFF")
+    b.emit(f"shl.b32 {bits}, {e}, 23")
+    b.emit(f"setp.eq.u32 {pz}, {e}, 0")
+    b.emit(f"setp.eq.u32 {pn}, {e}, 255")
+    b.emit(f"@{pz} mov.b32 {bits}, 0x00400000")
+    b.emit(f"@{pn} mov.b32 {bits}, {_F32_NAN}")
+    b.emit(f"mov.b32 {f}, {bits}")
+    b.emit(f"mul.rn.f32 $0, {f}, 0f3F000000")
+    return b.text()
+
+
+def _e4m3_half_to_f32_asm() -> str:
+    """Exact ``0.5 * e4m3`` for E4M3 byte ``$1`` (subnormals and NaN included)."""
+    b = _PtxBlock()
+    _emit_e4m3_to_f32(b, "$0", "$1", 0, scale_f32=_F32_2_POW_119)
+    return b.text()
+
+
+def _e4m3x4_scaled_bf16x2x2_fma_asm() -> str:
+    """Packed SM80 ``fma.rn.bf16x2`` E4M3x4 -> scaled BF16x2x2 with NaN handling.
+
+    Each E4M3 magnitude ``0x00..0x7F`` is positioned at BF16 bits ``[10:4]``
+    (values ``0x0000..0x07F0``).  Adding ``0x0010`` sets bit 11 (``0x0800``)
+    only for the NaN code ``0x7F`` (no carry between lanes); multiplying that
+    bit by 15 produces ``0x7800``, turning ``0x07F0`` into quiet NaN ``0x7FF0``
+    before the bias-correction and scale ``fma.rn.bf16x2`` instructions.
+    """
+    b = _PtxBlock()
+    z, x0, x1 = b.reg("b32"), b.reg("b32"), b.reg("b32")
+    s0, s1, n0, n1 = b.reg("b32"), b.reg("b32"), b.reg("b32"), b.reg("b32")
+    v0, v1, bias, nz = b.reg("b32"), b.reg("b32"), b.reg("b32"), b.reg("b32")
+    b.emit(f"mov.b32 {z}, 0")
+    b.emit(f"mov.b32 {bias}, 0x7B807B80")
+    b.emit(f"mov.b32 {nz}, 0x80008000")
+    b.emit(f"prmt.b32 {x0}, $2, {z}, 0x1404")
+    b.emit(f"prmt.b32 {x1}, $2, {z}, 0x3424")
+    b.emit(f"shr.u32 {s0}, {x0}, 4")
+    b.emit(f"shr.u32 {s1}, {x1}, 4")
+    b.emit(f"and.b32 {s0}, {s0}, 0x07F007F0")
+    b.emit(f"and.b32 {s1}, {s1}, 0x07F007F0")
+    b.emit(f"add.u32 {n0}, {s0}, 0x00100010")
+    b.emit(f"add.u32 {n1}, {s1}, 0x00100010")
+    b.emit(f"and.b32 {n0}, {n0}, 0x08000800")
+    b.emit(f"and.b32 {n1}, {n1}, 0x08000800")
+    b.emit(f"mul.lo.u32 {n0}, {n0}, 15")
+    b.emit(f"mul.lo.u32 {n1}, {n1}, 15")
+    b.emit(f"lop3.b32 {v0}, {x0}, {nz}, {s0}, 0xEA")
+    b.emit(f"lop3.b32 {v1}, {x1}, {nz}, {s1}, 0xEA")
+    b.emit(f"or.b32 {v0}, {v0}, {n0}")
+    b.emit(f"or.b32 {v1}, {v1}, {n1}")
+    b.emit(f"fma.rn.bf16x2 {v0}, {v0}, {bias}, {nz}")
+    b.emit(f"fma.rn.bf16x2 {v1}, {v1}, {bias}, {nz}")
+    b.emit(f"fma.rn.bf16x2 $0, {v0}, $3, {nz}")
+    b.emit(f"fma.rn.bf16x2 $1, {v1}, $3, {nz}")
+    return b.text()
 
 
 def _ue8m0_asm() -> str:
@@ -224,13 +297,16 @@ def _int8x4_asm() -> str:
     return b.text()
 
 
-# Public PTX bodies (also consumed by the bit-exactness tests).
+# Public PTX bodies (also consumed by the PTX assembly and bit-exactness tests).
 UE8M0_TO_BF16X2_ASM = _ue8m0_asm()
 UE8M0X2_TO_BF16X2_PAIR_ASM = _ue8m0x2_pair_asm()
+UE8M0_HALF_TO_F32_ASM = _ue8m0_half_to_f32_asm()
 E4M3_TO_BF16X2_ASM = _e4m3_bf16_dup_asm(1)
 E4M3X2_TO_BF16X2_PAIR_ASM = _e4m3_bf16_dup_asm(2)
 E4M3X4_TO_BF16X2_QUAD_ASM = _e4m3_bf16_dup_asm(4)
+E4M3_HALF_TO_F32_ASM = _e4m3_half_to_f32_asm()
 E4M3X4_SCALED_TO_BF16X2X2_ASM = _e4m3x4_scaled_asm()
+E4M3X4_SCALED_BF16X2X2_FMA_ASM = _e4m3x4_scaled_bf16x2x2_fma_asm()
 E2M1X8_SCALED_TO_BF16X2X4_ASM = _e2m1x8_scaled_asm()
 INT8X4_TO_BF16X2X2_ASM = _int8x4_asm()
 
@@ -272,6 +348,22 @@ def _struct_asm(asm: str, n_out: int, args, *, loc, ip):
     return _unpack_struct(res, n_out, loc=loc, ip=ip)
 
 
+def _f32_asm(asm: str, args, *, loc, ip) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip) for a in args],
+            asm,
+            "=f" + ",r" * len(args),
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @dsl_user_op
 def ue8m0_to_bf16x2_sm8x(scale_byte: Uint32, *, loc=None, ip=None) -> Uint32:
     return _scalar_asm(UE8M0_TO_BF16X2_ASM, (scale_byte,), loc=loc, ip=ip)
@@ -280,6 +372,11 @@ def ue8m0_to_bf16x2_sm8x(scale_byte: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def ue8m0x2_to_bf16x2_pair_sm8x(scale_u16: Uint32, *, loc=None, ip=None):
     return _struct_asm(UE8M0X2_TO_BF16X2_PAIR_ASM, 2, (scale_u16,), loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ue8m0_half_to_f32_sm8x(scale_byte: Uint32, *, loc=None, ip=None) -> Float32:
+    return _f32_asm(UE8M0_HALF_TO_F32_ASM, (scale_byte,), loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -298,11 +395,25 @@ def e4m3x4_to_bf16x2_quad_sm8x(scale_u32: Uint32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def e4m3_half_to_f32_sm8x(scale_byte: Uint32, *, loc=None, ip=None) -> Float32:
+    return _f32_asm(E4M3_HALF_TO_F32_ASM, (scale_byte,), loc=loc, ip=ip)
+
+
+@dsl_user_op
 def e4m3x4_scaled_to_bf16x2x2_sm8x(
     packed4: Uint32, factors_bf16x2: Uint32, *, loc=None, ip=None
 ):
     return _struct_asm(
         E4M3X4_SCALED_TO_BF16X2X2_ASM, 2, (packed4, factors_bf16x2), loc=loc, ip=ip
+    )
+
+
+@dsl_user_op
+def e4m3x4_scaled_bf16x2x2_fma_sm8x(
+    packed4: Uint32, scale_bf16x2: Uint32, *, loc=None, ip=None
+):
+    return _struct_asm(
+        E4M3X4_SCALED_BF16X2X2_FMA_ASM, 2, (packed4, scale_bf16x2), loc=loc, ip=ip
     )
 
 

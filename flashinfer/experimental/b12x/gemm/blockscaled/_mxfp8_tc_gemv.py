@@ -681,11 +681,19 @@ class MXFP8MultiRowTCGemvKernel:
         self.n_per_cta = int(n_per_cta)
         # SM8x (Ampere/Ada) has no programmatic dependent launch or cluster DSMEM.
         self.sm8x = bool(sm8x)
-        self.use_pdl = bool(use_pdl) and not self.sm8x
+        if self.sm8x and bool(use_pdl):
+            raise ValueError(
+                "Programmatic dependent launch (use_pdl=True) is not supported on SM8x"
+            )
+        if self.sm8x and bool(use_dsmem):
+            raise ValueError(
+                "DSMEM cluster split-K (use_dsmem=True) is not supported on SM8x"
+            )
+        self.use_pdl = bool(use_pdl)
         if type(rhs_prefetch_ready) is not bool:
             raise TypeError("rhs_prefetch_ready must be a boolean")
         self.rhs_prefetch_ready = rhs_prefetch_ready and self.use_pdl
-        self.use_dsmem = bool(use_dsmem) and not self.sm8x
+        self.use_dsmem = bool(use_dsmem)
         if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
             raise ValueError(
                 f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
@@ -1853,11 +1861,19 @@ def _compile_mxfp8_tc_gemv_cached(
     eff_warps = effective_mxfp8_tc_gemv_warps(active_k, split_k, warps)
     n_per_cta = int(n_per_cta)
     sm8x = is_sm8x_target(ordinal)
-    use_pdl = bool(use_pdl) and not sm8x
+    if sm8x and bool(use_pdl):
+        raise ValueError(
+            f"Programmatic dependent launch (use_pdl=True) is not supported on SM8x device {ordinal}"
+        )
+    if sm8x and bool(use_dsmem):
+        raise ValueError(
+            f"DSMEM cluster split-K (split_k={split_k}) is not supported on SM8x device {ordinal}"
+        )
+    use_pdl = bool(use_pdl)
     if type(rhs_prefetch_ready) is not bool:
         raise TypeError("rhs_prefetch_ready must be a boolean")
     rhs_prefetch_ready = rhs_prefetch_ready and use_pdl
-    use_dsmem = bool(use_dsmem) and not sm8x
+    use_dsmem = bool(use_dsmem)
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
         in_features,
@@ -2075,7 +2091,10 @@ def compile_mxfp8_tc_gemv(
     """Compile MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
     sm8x = is_sm8x_target(ordinal)
     if sm8x:
-        # SM8x has neither programmatic dependent launch nor cluster DSMEM.
+        if use_pdl is True:
+            raise ValueError(
+                f"Programmatic dependent launch (use_pdl=True) is not supported on SM8x device {ordinal}"
+            )
         resolved_pdl = False
     else:
         resolved_pdl = (
@@ -2088,6 +2107,10 @@ def compile_mxfp8_tc_gemv(
     resolved_rhs_prefetch = rhs_prefetch_ready and resolved_pdl
     auto_dsmem = use_dsmem is None
     if sm8x:
+        if use_dsmem is True:
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on SM8x device {ordinal}"
+            )
         resolved_dsmem = False
     elif auto_dsmem:
         resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
@@ -2190,11 +2213,19 @@ def _compile_mxfp8_tc_gemv_rope_cached(
     head_dim = int(head_dim)
     rope_dim = int(rope_dim)
     sm8x = is_sm8x_target(ordinal)
-    use_pdl = bool(use_pdl) and not sm8x
+    if sm8x and bool(use_pdl):
+        raise ValueError(
+            f"Programmatic dependent launch (use_pdl=True) is not supported on SM8x device {ordinal}"
+        )
+    if sm8x and bool(use_dsmem):
+        raise ValueError(
+            f"DSMEM cluster split-K (split_k={split_k}) is not supported on SM8x device {ordinal}"
+        )
+    use_pdl = bool(use_pdl)
     if type(rhs_prefetch_ready) is not bool:
         raise TypeError("rhs_prefetch_ready must be a boolean")
     rhs_prefetch_ready = rhs_prefetch_ready and use_pdl
-    use_dsmem = bool(use_dsmem) and not sm8x
+    use_dsmem = bool(use_dsmem)
     kernel = MXFP8MultiRowTCGemvKernel(
         n,
         in_features,
@@ -2392,7 +2423,10 @@ def compile_mxfp8_tc_gemv_rope(
     """Compile fused-RoPE MXFP8 TC-GEMV; set ``rhs_prefetch_ready=True`` only for pre-launch-immutable RHS."""
     sm8x = is_sm8x_target(ordinal)
     if sm8x:
-        # SM8x has neither programmatic dependent launch nor cluster DSMEM.
+        if use_pdl is True:
+            raise ValueError(
+                f"Programmatic dependent launch (use_pdl=True) is not supported on SM8x device {ordinal}"
+            )
         resolved_pdl = False
     else:
         resolved_pdl = (
@@ -2405,6 +2439,10 @@ def compile_mxfp8_tc_gemv_rope(
     resolved_rhs_prefetch = rhs_prefetch_ready and resolved_pdl
     auto_dsmem = use_dsmem is None
     if sm8x:
+        if use_dsmem is True:
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on SM8x device {ordinal}"
+            )
         resolved_dsmem = False
     elif auto_dsmem:
         resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(

@@ -36,10 +36,13 @@ Per-K32 block scaling (Q8_0 and W4A8)
 Each K32 block's INT32 MMA starts from the integer bit pattern of
 ``1.5 * 2**23``, so the result reinterprets directly as the FP32 value
 ``1.5 * 2**23 + block_sum`` (exact because ``|block_sum| <= 32 * 127 * 127``).
-``fma(x, s_w, -1.5 * 2**23 * s_w)`` then yields ``round(block_sum * s_w)`` with
-a single rounding (the bias product is exact for FP16, UE8M0 and E4M3 scales),
-and a second FMA folds in ``s_a`` into the FP32 running accumulator.  This
-avoids slow integer-to-float conversions on SM86/SM89.
+For Q8_0 (FP16 scales) and NVFP4 (E4M3 scales), ``fma(x, s_w, -1.5 * 2**23 * s_w)``
+yields ``round(block_sum * s_w)`` with a single rounding and a second FMA folds
+in ``s_a``.  For MXFP4 (UE8M0 scales up to ``2**127``), ``s_w * -1.5 * 2**23``
+would overflow FP32 for exponents ``e in [233, 254]``, so the kernel recovers
+exact ``d = x - 1.5 * 2**23`` via ``sub.rn.f32`` and accumulates
+``fma(d, s_w * s_a, acc)``.  Both paths avoid slow integer-to-float conversions
+on SM86/SM89.
 
 Weights-side K-permutation (W4A8)
 ---------------------------------
@@ -53,6 +56,8 @@ CUDA-graph safe after the first (compiling) call for a given weight shape.
 """
 
 from __future__ import annotations
+
+import functools
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -87,22 +92,22 @@ from b12x._lib.utils.device import (
 )
 from b12x._lib.utils.pointers import make_ptr
 
+from ._sm8x_dequant import (
+    e4m3_half_to_f32_sm8x,
+    e4m3x4_scaled_bf16x2x2_fma_sm8x,
+    ue8m0_half_to_f32_sm8x,
+    ue8m0_to_bf16x2_sm8x,
+)
+
 __all__ = [
     "Sm8xMxfp8W8A16Gemm",
     "Sm8xQ8W8A8Gemm",
     "Sm8xW4A8Gemm",
     "Sm8xW8A8PerChannelGemm",
-    "is_sm8x_int8_gemm_supported",
+    "compile_sm8x_gemm",
     "quantize_bf16_to_int8_k32",
     "quantize_bf16_to_int8_per_row",
-    "sm8x_mxfp4_w4a8_gemm",
-    "sm8x_mxfp8_w8a16_gemm",
-    "sm8x_nvfp4_w4a8_gemm",
-    "sm8x_q8_0_w8a8_gemm",
     "sm8x_gemm_workspace_bytes",
-    "compile_sm8x_gemm",
-    "sm8x_q8_0_w8a8_workspace_bytes",
-    "sm8x_w4a8_workspace_bytes",
     "sm8x_w8a8_per_channel_gemm",
 ]
 
@@ -131,14 +136,6 @@ _QUANT_K32 = 1
 # 1.5 * 2**23 + s exactly for |s| < 2**22.
 _MAGIC_I32 = 0x4B400000
 _MAGIC_F32 = 12582912.0
-
-
-def is_sm8x_int8_gemm_supported(device: torch.device | int | None = None) -> bool:
-    """Return whether ``device`` is an Ampere/Ada (SM8x) part these kernels target."""
-    if not torch.cuda.is_available():
-        return False
-    major, _minor = torch.cuda.get_device_capability(device)
-    return major == 8
 
 
 # =============================================================================
@@ -318,6 +315,48 @@ def _magic_block_fma(
 
 
 @dsl_user_op
+def _magic_block_sub_fma(
+    biased: Int32,
+    s_w: Float32,
+    s_a: Float32,
+    acc: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Float32:
+    """``acc + block_sum * (s_w * s_a)`` without forming ``s_w * MAGIC_F32``.
+
+    Used for MXFP4 UE8M0 scales where ``s_w`` reaches ``2**126`` and
+    ``s_w * (-1.5 * 2**23)`` would overflow FP32 for exponents ``e in [233, 254]``.
+    ``x - 1.5 * 2**23`` is exact in FP32 for all ``|block_sum| <= 48768``.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Int32(biased).ir_value(loc=loc, ip=ip),
+                Float32(s_w).ir_value(loc=loc, ip=ip),
+                Float32(s_a).ir_value(loc=loc, ip=ip),
+                Float32(acc).ir_value(loc=loc, ip=ip),
+            ],
+            """{
+                .reg .f32 x, d, s;
+                mov.b32 x, $1;
+                sub.rn.f32 d, x, 0f4B400000;
+                mul.rn.f32 s, $2, $3;
+                fma.rn.f32 $0, d, s, $4;
+            }""",
+            "=f,r,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _e2m1x8_to_s8x8(packed: Uint32, *, loc=None, ip=None):
     """Expand eight E2M1 nibbles into exact signed INT8 ``2 * e2m1`` lanes.
 
@@ -350,7 +389,7 @@ def _e2m1x8_to_s8x8(packed: Uint32, *, loc=None, ip=None):
             prmt.b32 m, lm, z, sgh;
             lop3.b32 $1, p, n, m, 0xD8;
         }""",
-        "=r,=r,r",
+        "=&r,=&r,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -360,63 +399,6 @@ def _e2m1x8_to_s8x8(packed: Uint32, *, loc=None, ip=None):
     return (
         Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _ue8m0_half_to_f32(byte: Uint32, *, loc=None, ip=None) -> Float32:
-    """Exact ``0.5 * 2**(e - 127)`` for a UE8M0 byte (byte 0 -> ``2**-128``)."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Uint32(byte).ir_value(loc=loc, ip=ip)],
-            """{
-                .reg .pred pz;
-                .reg .b32 e, bits;
-                .reg .f32 f;
-                and.b32 e, $1, 0xFF;
-                shl.b32 bits, e, 23;
-                setp.eq.u32 pz, e, 0;
-                @pz mov.b32 bits, 0x00400000;
-                mov.b32 f, bits;
-                mul.rn.f32 $0, f, 0f3F000000;
-            }""",
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _e4m3_half_to_f32(byte: Uint32, *, loc=None, ip=None) -> Float32:
-    """Exact ``0.5 * e4m3`` from integer bit operations (subnormals included)."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Uint32(byte).ir_value(loc=loc, ip=ip)],
-            """{
-                .reg .b32 b, mag, sgn, bits;
-                .reg .f32 f;
-                and.b32 b, $1, 0xFF;
-                and.b32 mag, b, 0x7F;
-                shl.b32 mag, mag, 20;
-                and.b32 sgn, b, 0x80;
-                shl.b32 sgn, sgn, 24;
-                or.b32 bits, mag, sgn;
-                mov.b32 f, bits;
-                mul.rn.f32 $0, f, 0f7B000000;
-            }""",
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -442,84 +424,6 @@ def _f16x2_to_f32x2(packed: Uint32, *, loc=None, ip=None):
     return (
         Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _ue8m0_to_bf16x2(byte: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Exact UE8M0 -> broadcast BF16x2 (byte 0 -> subnormal ``2**-127``)."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(byte).ir_value(loc=loc, ip=ip)],
-            """{
-                .reg .pred pz, pn;
-                .reg .b32 e, h, s;
-                and.b32 e, $1, 0xFF;
-                shl.b32 h, e, 7;
-                setp.eq.u32 pz, e, 0;
-                setp.eq.u32 pn, e, 255;
-                @pz mov.b32 h, 0x00000040;
-                @pn mov.b32 h, 0x00007FFF;
-                shl.b32 s, h, 16;
-                or.b32 $0, s, h;
-            }""",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _e4m3x4_to_scaled_bf16x2x2(
-    packed: Uint32, scale_bf16x2: Uint32, *, loc=None, ip=None
-):
-    """Exact SM80 E4M3x4 -> BF16x2x2 dequant, then one exact BF16 scale multiply.
-
-    Each byte's sign/exponent/mantissa bits move into BF16 position with
-    ``prmt``/shift/``lop3``; multiplying by ``2**120`` with ``fma.rn.bf16x2``
-    corrects the exponent bias exactly (subnormals included).  The second FMA
-    applies the UE8M0 block scale, equal to ``value.to(bf16) * scale.to(bf16)``.
-    Returns ``(bf16x2(b0, b1), bf16x2(b2, b3))``.
-    """
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [
-            Uint32(packed).ir_value(loc=loc, ip=ip),
-            Uint32(scale_bf16x2).ir_value(loc=loc, ip=ip),
-        ],
-        """{
-            .reg .b32 z, x0, x1, s0, s1, v0, v1, bias, nz;
-            mov.b32 z, 0;
-            mov.b32 bias, 0x7B807B80;
-            mov.b32 nz, 0x80008000;
-            prmt.b32 x0, $2, z, 0x1404;
-            prmt.b32 x1, $2, z, 0x3424;
-            shr.u32 s0, x0, 4;
-            shr.u32 s1, x1, 4;
-            and.b32 s0, s0, 0x07F007F0;
-            and.b32 s1, s1, 0x07F007F0;
-            lop3.b32 v0, x0, nz, s0, 0xEA;
-            lop3.b32 v1, x1, nz, s1, 0xEA;
-            fma.rn.bf16x2 v0, v0, bias, nz;
-            fma.rn.bf16x2 v1, v1, bias, nz;
-            fma.rn.bf16x2 $0, v0, $3, nz;
-            fma.rn.bf16x2 $1, v1, $3, nz;
-        }""",
-        "=r,=r,r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
 
 
@@ -564,13 +468,13 @@ def _bf16x8_absmax(
                 abs.f32 f, f;
                 abs.f32 g, g;
                 abs.f32 h, h;
-                max.f32 a, a, b;
-                max.f32 c, c, d;
-                max.f32 e, e, f;
-                max.f32 g, g, h;
-                max.f32 a, a, c;
-                max.f32 e, e, g;
-                max.f32 $0, a, e;
+                max.NaN.f32 a, a, b;
+                max.NaN.f32 c, c, d;
+                max.NaN.f32 e, e, f;
+                max.NaN.f32 g, g, h;
+                max.NaN.f32 a, a, c;
+                max.NaN.f32 e, e, g;
+                max.NaN.f32 $0, a, e;
             }""",
             "=f,r,r,r,r",
             has_side_effects=False,
@@ -588,7 +492,7 @@ def _fmax(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
         llvm.inline_asm(
             T.f32(),
             [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-            "max.f32 $0, $1, $2;",
+            "max.NaN.f32 $0, $1, $2;",
             "=f,f,f",
             has_side_effects=False,
             is_align_stack=False,
@@ -605,6 +509,8 @@ def _int8_scale_from_amax(amax: Float32, *, loc=None, ip=None) -> Float32:
 
     PyTorch lowers division by a Python scalar to a multiply by the FP32
     reciprocal, so this uses ``amax * fp32(1/127)`` for bit-exact parity.
+    Uses ``max.NaN.f32`` so NaN activations propagate to the scale rather than
+    being silently clamped to ``1e-12``.
     """
     return Float32(
         llvm.inline_asm(
@@ -613,7 +519,7 @@ def _int8_scale_from_amax(amax: Float32, *, loc=None, ip=None) -> Float32:
             """{
                 .reg .f32 s;
                 mul.rn.f32 s, $1, 0f3C010204;
-                max.f32 $0, s, 0f2B8CBCCC;
+                max.NaN.f32 $0, s, 0f2B8CBCCC;
             }""",
             "=f,f",
             has_side_effects=False,
@@ -626,17 +532,35 @@ def _int8_scale_from_amax(amax: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _rcp_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE round-to-nearest FP32 reciprocal."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(value).ir_value(loc=loc, ip=ip)],
+            "rcp.rn.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _quant_bf16x4_to_s8x4(
-    w0: Uint32, w1: Uint32, scale: Float32, *, loc=None, ip=None
+    w0: Uint32, w1: Uint32, inv_scale: Float32, *, loc=None, ip=None
 ) -> Uint32:
-    """``clamp(rint(x / scale), -127, 127)`` for four packed BF16 values."""
+    """``clamp(rint(x * inv_scale), -127, 127)`` for four packed BF16 values."""
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [
                 Uint32(w0).ir_value(loc=loc, ip=ip),
                 Uint32(w1).ir_value(loc=loc, ip=ip),
-                Float32(scale).ir_value(loc=loc, ip=ip),
+                Float32(inv_scale).ir_value(loc=loc, ip=ip),
             ],
             """{
                 .reg .b32 u0, u1, u2, u3, p01, p23;
@@ -650,10 +574,10 @@ def _quant_bf16x4_to_s8x4(
                 mov.b32 x1, u1;
                 mov.b32 x2, u2;
                 mov.b32 x3, u3;
-                div.rn.f32 x0, x0, $3;
-                div.rn.f32 x1, x1, $3;
-                div.rn.f32 x2, x2, $3;
-                div.rn.f32 x3, x3, $3;
+                mul.rn.f32 x0, x0, $3;
+                mul.rn.f32 x1, x1, $3;
+                mul.rn.f32 x2, x2, $3;
+                mul.rn.f32 x3, x3, $3;
                 cvt.rni.s32.f32 i0, x0;
                 cvt.rni.s32.f32 i1, x1;
                 cvt.rni.s32.f32 i2, x2;
@@ -769,8 +693,9 @@ class _Sm8xInt8ActQuantKernel:
         amax = _fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
         amax = _fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
         s = _int8_scale_from_amax(amax)
-        q0 = _quant_bf16x4_to_s8x4(w0, w1, s)
-        q1 = _quant_bf16x4_to_s8x4(w2, w3, s)
+        inv_s = _rcp_f32(s)
+        q0 = _quant_bf16x4_to_s8x4(w0, w1, inv_s)
+        q1 = _quant_bf16x4_to_s8x4(w2, w3, inv_s)
         if valid:
             if cutlass.const_expr(self.slot_order):
                 blk = Int64(row) * Int64(self.k) + Int64(c >> 2) * Int64(32)
@@ -806,12 +731,13 @@ class _Sm8xInt8ActQuantKernel:
         for sh in cutlass.range_constexpr(5):
             amax = _fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=16 >> sh))
         s = _int8_scale_from_amax(amax)
+        inv_s = _rcp_f32(s)
         for it in cutlass.range(self.row_iters):
             c = Int32(it) * Int32(32) + lane
             if valid_row and c < Int32(self.chunks):
                 w0, w1, w2, w3 = ld_global_nc_v4_u32(x_row + Int64(c) * Int64(16))
-                q0 = _quant_bf16x4_to_s8x4(w0, w1, s)
-                q1 = _quant_bf16x4_to_s8x4(w2, w3, s)
+                q0 = _quant_bf16x4_to_s8x4(w0, w1, inv_s)
+                q1 = _quant_bf16x4_to_s8x4(w2, w3, inv_s)
                 st_global_v2_u32(q_row + Int64(c) * Int64(8), q0, q1)
         if valid_row and lane == Int32(0):
             st_global_f32(Int64(scale.toint()) + Int64(row_c) * Int64(4), s)
@@ -839,21 +765,21 @@ def _compile_act_quant(ordinal: int, mode: int, k: int, slot_order: bool):
         )
 
     def run(x, q, scale, stream):
+        run_ptrs(x.data_ptr(), q.data_ptr(), scale.data_ptr(), int(x.shape[0]), stream)
+
+    def run_ptrs(x_ptr, q_ptr, scale_ptr, m, stream):
         run_compiled(
             raw,
             (
-                make_ptr(
-                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(Uint8, q.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(
-                    Float32, scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                Int32(x.shape[0]),
+                make_ptr(BFloat16, x_ptr, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, q_ptr, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, scale_ptr, cute.AddressSpace.gmem, assumed_align=4),
+                Int32(m),
                 cuda_stream_from_int_or_current(stream),
             ),
         )
 
+    run.run_ptrs = run_ptrs
     return attach_programs(run, raw)
 
 
@@ -1297,22 +1223,27 @@ class _Sm8xInt8MmaGemm:
                         cbase = st + Int32(self.sw_off) + col * Int32(4) + boff
                         e0 = _ld_shared_u8(cbase)
                         e1 = _ld_shared_u8(cbase + Int32(4))
-                        swl.append((_ue8m0_half_to_f32(e0), _ue8m0_half_to_f32(e1)))
+                        swl.append(
+                            (ue8m0_half_to_f32_sm8x(e0), ue8m0_half_to_f32_sm8x(e1))
+                        )
                     else:
                         cbase = st + Int32(self.sw_off) + col * Int32(4) + Int32(kk * 2)
                         u0 = ld_shared_u16_zx(cbase)
                         u1 = ld_shared_u16_zx(cbase + Int32(4))
-                        swl.append((_e4m3_half_to_f32(u0), _e4m3_half_to_f32(u1)))
+                        swl.append(
+                            (e4m3_half_to_f32_sm8x(u0), e4m3_half_to_f32_sm8x(u1))
+                        )
                         swl.append(
                             (
-                                _e4m3_half_to_f32(u0 >> Uint32(8)),
-                                _e4m3_half_to_f32(u1 >> Uint32(8)),
+                                e4m3_half_to_f32_sm8x(u0 >> Uint32(8)),
+                                e4m3_half_to_f32_sm8x(u1 >> Uint32(8)),
                             )
                         )
                     for hh in cutlass.range_constexpr(nh):
                         s0, s1 = swl[hh]
-                        nb0 = s0 * Float32(-_MAGIC_F32)
-                        nb1 = s1 * Float32(-_MAGIC_F32)
+                        if cutlass.const_expr(self.mode != _MODE_MXFP4):
+                            nb0 = s0 * Float32(-_MAGIC_F32)
+                            nb1 = s1 * Float32(-_MAGIC_F32)
                         b0 = bf[nt, 0]
                         b1 = bf[nt, 1]
                         if cutlass.const_expr(self.mode == _MODE_NVFP4):
@@ -1332,18 +1263,32 @@ class _Sm8xInt8MmaGemm:
                                 b0,
                                 b1,
                             )
-                            acc[0, nt, mt] = _magic_block_fma(
-                                d0, s0, nb0, sa_r[mt, 0], acc[0, nt, mt]
-                            )
-                            acc[1, nt, mt] = _magic_block_fma(
-                                d1, s1, nb1, sa_r[mt, 0], acc[1, nt, mt]
-                            )
-                            acc[2, nt, mt] = _magic_block_fma(
-                                d2, s0, nb0, sa_r[mt, 1], acc[2, nt, mt]
-                            )
-                            acc[3, nt, mt] = _magic_block_fma(
-                                d3, s1, nb1, sa_r[mt, 1], acc[3, nt, mt]
-                            )
+                            if cutlass.const_expr(self.mode == _MODE_MXFP4):
+                                acc[0, nt, mt] = _magic_block_sub_fma(
+                                    d0, s0, sa_r[mt, 0], acc[0, nt, mt]
+                                )
+                                acc[1, nt, mt] = _magic_block_sub_fma(
+                                    d1, s1, sa_r[mt, 0], acc[1, nt, mt]
+                                )
+                                acc[2, nt, mt] = _magic_block_sub_fma(
+                                    d2, s0, sa_r[mt, 1], acc[2, nt, mt]
+                                )
+                                acc[3, nt, mt] = _magic_block_sub_fma(
+                                    d3, s1, sa_r[mt, 1], acc[3, nt, mt]
+                                )
+                            else:
+                                acc[0, nt, mt] = _magic_block_fma(
+                                    d0, s0, nb0, sa_r[mt, 0], acc[0, nt, mt]
+                                )
+                                acc[1, nt, mt] = _magic_block_fma(
+                                    d1, s1, nb1, sa_r[mt, 0], acc[1, nt, mt]
+                                )
+                                acc[2, nt, mt] = _magic_block_fma(
+                                    d2, s0, nb0, sa_r[mt, 1], acc[2, nt, mt]
+                                )
+                                acc[3, nt, mt] = _magic_block_fma(
+                                    d3, s1, nb1, sa_r[mt, 1], acc[3, nt, mt]
+                                )
 
     @cute.jit
     def _epilogue(
@@ -1475,28 +1420,33 @@ def _compile_int8_gemm(
         )
 
     def run(a, sa, b, sw, out, gs, stream):
+        run_ptrs(
+            a.data_ptr(),
+            sa.data_ptr(),
+            b.data_ptr(),
+            sw.data_ptr(),
+            out.data_ptr(),
+            gs.data_ptr(),
+            int(a.shape[0]),
+            stream,
+        )
+
+    def run_ptrs(a_ptr, sa_ptr, b_ptr, sw_ptr, out_ptr, gs_ptr, m, stream):
         run_compiled(
             raw,
             (
-                make_ptr(Uint8, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(
-                    Float32, sa.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
-                ),
-                make_ptr(Uint8, b.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(
-                    Uint8, sw.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                make_ptr(
-                    Float32, gs.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                Int32(a.shape[0]),
+                make_ptr(Uint8, a_ptr, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Float32, sa_ptr, cute.AddressSpace.gmem, assumed_align=8),
+                make_ptr(Uint8, b_ptr, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(Uint8, sw_ptr, cute.AddressSpace.gmem, assumed_align=16),
+                make_ptr(BFloat16, out_ptr, cute.AddressSpace.gmem, assumed_align=4),
+                make_ptr(Float32, gs_ptr, cute.AddressSpace.gmem, assumed_align=4),
+                Int32(m),
                 cuda_stream_from_int_or_current(stream),
             ),
         )
 
+    run.run_ptrs = run_ptrs
     return attach_programs(run, raw)
 
 
@@ -1756,7 +1706,7 @@ class Sm8xMxfp8W8A16Gemm:
             sc = []
             for nt in cutlass.range_constexpr(self.nt):
                 e = _ld_global_nc_u8(sf_lane + sfo + Int64(nt * 128 + kb))
-                sc.append(_ue8m0_to_bf16x2(e))
+                sc.append(ue8m0_to_bf16x2_sm8x(e))
             # Weight bytes for both k16 halves of this K32 block, per n8 tile.
             bw = cute.make_rmem_tensor((self.nt, 2), Uint32)
             b_addr = st + (b_lane ^ Int32(kb * 32))
@@ -1769,7 +1719,7 @@ class Sm8xMxfp8W8A16Gemm:
             for ks in cutlass.range_constexpr(2):
                 bf = cute.make_rmem_tensor((self.nt, 2), Uint32)
                 for nt in cutlass.range_constexpr(self.nt):
-                    lo, hi = _e4m3x4_to_scaled_bf16x2x2(bw[nt, ks], sc[nt])
+                    lo, hi = e4m3x4_scaled_bf16x2x2_fma_sm8x(bw[nt, ks], sc[nt])
                     bf[nt, 0] = lo
                     bf[nt, 1] = hi
                 a_addr = st + (a_lane ^ Int32((kb * 2 + ks) * 32))
@@ -1863,6 +1813,7 @@ def _as_u8(t: torch.Tensor) -> torch.Tensor:
     return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
 
+@functools.lru_cache(maxsize=None)
 def _num_sms(ordinal: int) -> int:
     return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
 
@@ -1889,13 +1840,6 @@ def _out_or_alloc(out, m: int, n: int, device) -> torch.Tensor:
     if tuple(out.shape) != (m, n):
         raise ValueError(f"out must have shape {(m, n)}, got {tuple(out.shape)}")
     return out
-
-
-def _check_x_bf16(x: torch.Tensor, k: int) -> int:
-    _check("x_bf16", x, (torch.bfloat16,))
-    if x.ndim != 2 or int(x.shape[1]) != k:
-        raise ValueError(f"x_bf16 must have shape [M, {k}], got {tuple(x.shape)}")
-    return int(x.shape[0])
 
 
 def _quantize(x, q_out, scale_out, mode: int, slot_order: bool, stream) -> None:
@@ -1949,32 +1893,20 @@ def _act_workspace_bytes(m: int, k: int) -> int:
     return align_up(int(m) * int(k), SCRATCH_ALIGN_BYTES) + int(m) * (int(k) // 32) * 4
 
 
-def sm8x_q8_0_w8a8_workspace_bytes(m: int, k: int) -> int:
-    """Caller-owned scratch bytes for :func:`sm8x_q8_0_w8a8_gemm` (INT8 x + scales)."""
-    return _act_workspace_bytes(m, k)
-
-
-def sm8x_w4a8_workspace_bytes(m: int, k: int) -> int:
-    """Caller-owned scratch bytes for the SM8x MXFP4/NVFP4 W4A8 GEMMs."""
-    return _act_workspace_bytes(m, k)
-
-
-def _act_workspace(workspace, m: int, k: int, device):
+def _act_workspace_ptrs(workspace, m: int, k: int, device):
     need = _act_workspace_bytes(m, k)
     if workspace is None:
-        workspace = torch.empty((max(need, 1),), dtype=torch.uint8, device=device)
-    else:
-        _check("workspace", workspace, None, device)
-        workspace = workspace.view(-1).view(torch.uint8)
-        if workspace.numel() < need:
-            raise ValueError(
-                f"workspace needs {need} bytes, got {workspace.numel()} "
-                "(see sm8x_*_workspace_bytes)"
-            )
-    q_bytes = align_up(m * k, SCRATCH_ALIGN_BYTES)
-    q = workspace[: m * k].view(m, k)
-    scales = workspace[q_bytes : q_bytes + m * (k // 32) * 4].view(torch.float32)
-    return q, scales.view(m, k // 32)
+        buf = torch.empty((max(need, 1),), dtype=torch.uint8, device=device)
+        base = buf.data_ptr()
+        return base, base + align_up(m * k, SCRATCH_ALIGN_BYTES), buf
+    nbytes = workspace.numel() * workspace.element_size()
+    if nbytes < need:
+        raise ValueError(
+            f"workspace needs {need} bytes, got {nbytes} "
+            "(see sm8x_gemm_workspace_bytes)"
+        )
+    base = workspace.data_ptr()
+    return base, base + align_up(m * k, SCRATCH_ALIGN_BYTES), workspace
 
 
 def sm8x_w8a8_per_channel_gemm(
@@ -1987,8 +1919,10 @@ def sm8x_w8a8_per_channel_gemm(
 ) -> torch.Tensor:
     """``out[m, n] = bf16(s_a[m] * s_w[n] * sum_k q_a[m, k] * w_q[n, k])``.
 
-    ``q_a [M, K]`` INT8, ``s_a [M]`` FP32, ``w_q [N, K]`` INT8 row-major with
-    ``K % 64 == 0`` and ``N % 8 == 0``, ``s_w [N]`` FP32.
+    Standalone SM8x per-channel W8A8 helper (not wired into
+    ``b12x.gemm.blockscaled.plan``).  ``q_a [M, K]`` INT8, ``s_a [M]`` FP32,
+    ``w_q [N, K]`` INT8 row-major with ``K % 64 == 0`` and ``N % 8 == 0``,
+    ``s_w [N]`` FP32.
     """
     _check("q_a", q_a, (torch.int8, torch.uint8))
     device = q_a.device
@@ -2017,187 +1951,10 @@ def sm8x_w8a8_per_channel_gemm(
     return out
 
 
-def sm8x_q8_0_w8a8_gemm(
-    x_bf16: torch.Tensor,
-    values: torch.Tensor,
-    metadata: torch.Tensor,
-    out: torch.Tensor | None = None,
-    workspace: torch.Tensor | None = None,
-    stream=None,
-) -> torch.Tensor:
-    """BF16 ``x [M, K]`` x in-place ``BlockQuantLinearWeight('q8_0')`` storage.
-
-    ``values`` is ``[N/B, K/32, B, 32]`` INT8/UINT8 (``B = 128`` when
-    ``N % 128 == 0`` else 8) and ``metadata`` is ``[K/32, N, 2]`` UINT8 FP16
-    block scales.  ``x`` is quantized per (m, K32) into ``workspace``
-    (:func:`sm8x_q8_0_w8a8_workspace_bytes`; allocated when ``None``).
-    """
-    _check("values", values, (torch.int8, torch.uint8))
-    device = values.device
-    if values.ndim == 2:
-        n, k = int(values.shape[0]), int(values.shape[1])
-        if k <= 0 or k % 32 != 0:
-            raise ValueError(
-                f"Q8_0 values require K % 32 == 0, got {tuple(values.shape)}"
-            )
-        tile_b = 128 if n % 128 == 0 else 8
-        if n <= 0 or n % tile_b != 0:
-            raise ValueError(
-                f"Q8_0 values require N % {tile_b} == 0, got {tuple(values.shape)}"
-            )
-    elif values.ndim == 4 and values.shape[3] == 32:
-        tile_b = int(values.shape[2])
-        n = int(values.shape[0]) * tile_b
-        k = int(values.shape[1]) * 32
-        if tile_b != (128 if n % 128 == 0 else 8):
-            raise ValueError(f"Q8_0 tile width {tile_b} does not match N={n}")
-    else:
-        raise ValueError(
-            f"values must be [N, K] or [N/B, K/32, B, 32], got {tuple(values.shape)}"
-        )
-    _check("metadata", metadata, (torch.uint8, torch.float16), device)
-    meta = _as_u8(metadata).reshape(-1)
-    if meta.numel() != (k // 32) * n * 2:
-        raise ValueError(f"metadata must hold [K/32, N, 2] = {(k // 32, n, 2)} bytes")
-    m = _check_x_bf16(x_bf16, k)
-    out = _out_or_alloc(out, m, n, device)
-    if m == 0:
-        return out
-    q, sa = _act_workspace(workspace, m, k, device)
-    s = cuda_stream_to_int(stream)
-    ordinal = _device_index(x_bf16)
-    _compile_act_quant(ordinal, _QUANT_K32, k, False)(x_bf16, q, sa, s)
-    _compile_int8_gemm(ordinal, _MODE_Q8_0, n, k, 64, 3, tile_b, False)(
-        q, sa, _as_u8(values), meta, out, sa, s
-    )
-    return out
-
-
-def _w4a8(fmt, x_bf16, values, scale_mma, global_scale, kind, out, workspace, stream):
-    from ._a16 import scale_storage
-
-    _check("values", values, (torch.uint8,))
-    device = values.device
-    if values.ndim != 2:
-        raise ValueError(f"values must be packed [N, K/2], got {tuple(values.shape)}")
-    n = int(values.shape[0])
-    k = int(values.shape[1]) * 2
-    group = 32 if fmt == "mxfp4" else 16
-    sf = scale_storage(scale_mma, n, k, group)
-    _check("scale_mma storage", sf, (torch.uint8,), device)
-    m = _check_x_bf16(x_bf16, k)
-    out = _out_or_alloc(out, m, n, device)
-    if m == 0:
-        return out
-    if global_scale is None:
-        gs = sf
-    else:
-        _check("global_scale", global_scale, (torch.float32,), device, align=4)
-        if global_scale.numel() != 1:
-            raise ValueError("global_scale must be a scalar tensor")
-        gs = global_scale
-    q, sa = _act_workspace(workspace, m, k, device)
-    s = cuda_stream_to_int(stream)
-    ordinal = _device_index(x_bf16)
-    mode = _MODE_MXFP4 if fmt == "mxfp4" else _MODE_NVFP4
-    _compile_act_quant(ordinal, _QUANT_K32, k, True)(x_bf16, q, sa, s)
-    _compile_int8_gemm(ordinal, mode, n, k, 64, 4, 0, kind == "reciprocal")(
-        q, sa, values, sf, out, gs, s
-    )
-    return out
-
-
-def sm8x_mxfp4_w4a8_gemm(
-    x_bf16: torch.Tensor,
-    values: torch.Tensor,
-    scale_mma: torch.Tensor,
-    out: torch.Tensor | None = None,
-    workspace: torch.Tensor | None = None,
-    stream=None,
-) -> torch.Tensor:
-    """BF16 ``x`` x in-place ``MXFP4LinearWeight`` (``[N, K/2]`` E2M1 + UE8M0/32).
-
-    Weights expand exactly to INT8 ``2 * e2m1``; activations are quantized per
-    (m, K32) into ``workspace`` (:func:`sm8x_w4a8_workspace_bytes`).
-    """
-    return _w4a8("mxfp4", x_bf16, values, scale_mma, None, None, out, workspace, stream)
-
-
-def sm8x_nvfp4_w4a8_gemm(
-    x_bf16: torch.Tensor,
-    values: torch.Tensor,
-    scale_mma: torch.Tensor,
-    global_scale: torch.Tensor,
-    global_scale_kind: str = "multiplier",
-    out: torch.Tensor | None = None,
-    workspace: torch.Tensor | None = None,
-    stream=None,
-) -> torch.Tensor:
-    """BF16 ``x`` x in-place ``NVFP4LinearWeight`` (E2M1 + E4M3/16 + FP32 global).
-
-    ``global_scale_kind='multiplier'`` reconstructs ``e2m1 * e4m3 * g``;
-    ``'reciprocal'`` divides by ``g``.  Both 16-element groups of every K32
-    block are applied with their exact E4M3 scale (two half-masked MMAs).
-    """
-    if global_scale_kind not in ("multiplier", "reciprocal"):
-        raise ValueError("global_scale_kind must be 'multiplier' or 'reciprocal'")
-    if global_scale is None:
-        raise ValueError("NVFP4 requires a scalar FP32 global_scale tensor")
-    return _w4a8(
-        "nvfp4",
-        x_bf16,
-        values,
-        scale_mma,
-        global_scale,
-        global_scale_kind,
-        out,
-        workspace,
-        stream,
-    )
-
-
-def sm8x_mxfp8_w8a16_gemm(
-    x_bf16: torch.Tensor,
-    values: torch.Tensor,
-    scale_mma: torch.Tensor,
-    out: torch.Tensor | None = None,
-    stream=None,
-) -> torch.Tensor:
-    """BF16 ``x [M, K]`` x in-place ``MXFP8LinearWeight`` (``[N, K]`` E4M3 + UE8M0/32).
-
-    Exact E4M3 -> BF16 dequant with the UE8M0 scale folded in (one RN BF16
-    multiply, equal to ``value.to(bf16) * scale.to(bf16)``) and FP32 BF16-MMA
-    accumulation; the activation is consumed as BF16 without quantization.
-    """
-    from ._a16 import scale_storage
-
-    _check("values", values, (torch.uint8, torch.float8_e4m3fn))
-    device = values.device
-    if values.ndim != 2:
-        raise ValueError(f"values must be [N, K], got {tuple(values.shape)}")
-    n, k = map(int, values.shape)
-    sf = scale_storage(scale_mma, n, k, 32)
-    _check("scale_mma storage", sf, (torch.uint8,), device)
-    m = _check_x_bf16(x_bf16, k)
-    out = _out_or_alloc(out, m, n, device)
-    if m == 0:
-        return out
-    ordinal = _device_index(x_bf16)
-    n_tiles = (n + _TILE_N - 1) // _TILE_N
-    tile_m = _pick_tile_m(m, n_tiles, ordinal, True)
-    stages = 2 if tile_m == 128 else 3
-    _compile_mxfp8_gemm(ordinal, n, k, tile_m, stages)(
-        x_bf16, _as_u8(values), sf, out, cuda_stream_to_int(stream)
-    )
-    return out
-
-
 def sm8x_gemm_workspace_bytes(recipe: str, m: int, k: int) -> int:
     """Return caller-owned scratch bytes required for ``a16_backend='sm8x_gemm'``."""
-    if recipe == "q8_0":
-        return sm8x_q8_0_w8a8_workspace_bytes(m, k)
-    if recipe in ("mxfp4", "nvfp4"):
-        return sm8x_w4a8_workspace_bytes(m, k)
+    if recipe in ("q8_0", "mxfp4", "nvfp4"):
+        return _act_workspace_bytes(m, k)
     if recipe == "mxfp8":
         return 0
     raise ValueError(f"unsupported SM8x GEMM recipe {recipe!r}")
@@ -2218,16 +1975,29 @@ def compile_sm8x_gemm(
         tile_b = 128 if n % 128 == 0 else 8
         quant = _compile_act_quant(ordinal, _QUANT_K32, k, False)
         gemm = _compile_int8_gemm(ordinal, _MODE_Q8_0, n, k, 64, 3, tile_b, False)
+        quant_ptrs = quant.run_ptrs
+        gemm_ptrs = gemm.run_ptrs
 
         def run(source, values, scale_bytes, global_scale, output, workspace, stream):
             del global_scale
             m = int(source.shape[0])
             if m == 0:
                 return
-            q, sa = _act_workspace(workspace, m, k, source.device)
+            q_ptr, sa_ptr, _keepalive = _act_workspace_ptrs(
+                workspace, m, k, source.device
+            )
             s = cuda_stream_to_int(stream)
-            quant(source, q, sa, s)
-            gemm(q, sa, _as_u8(values), _as_u8(scale_bytes).reshape(-1), output, sa, s)
+            quant_ptrs(source.data_ptr(), q_ptr, sa_ptr, m, s)
+            gemm_ptrs(
+                q_ptr,
+                sa_ptr,
+                values.data_ptr(),
+                scale_bytes.data_ptr(),
+                output.data_ptr(),
+                sa_ptr,
+                m,
+                s,
+            )
 
         return attach_programs(run, quant, gemm)
 
@@ -2235,16 +2005,33 @@ def compile_sm8x_gemm(
         mode = _MODE_MXFP4 if recipe == "mxfp4" else _MODE_NVFP4
         quant = _compile_act_quant(ordinal, _QUANT_K32, k, True)
         gemm = _compile_int8_gemm(ordinal, mode, n, k, 64, 4, 0, bool(alpha_reciprocal))
+        quant_ptrs = quant.run_ptrs
+        gemm_ptrs = gemm.run_ptrs
 
         def run(source, values, scale_bytes, global_scale, output, workspace, stream):
             m = int(source.shape[0])
             if m == 0:
                 return
-            q, sa = _act_workspace(workspace, m, k, source.device)
+            q_ptr, sa_ptr, _keepalive = _act_workspace_ptrs(
+                workspace, m, k, source.device
+            )
             s = cuda_stream_to_int(stream)
-            gs = scale_bytes if global_scale is None else global_scale
-            quant(source, q, sa, s)
-            gemm(q, sa, _as_u8(values), _as_u8(scale_bytes), output, gs, s)
+            gs_ptr = (
+                scale_bytes.data_ptr()
+                if global_scale is None
+                else global_scale.data_ptr()
+            )
+            quant_ptrs(source.data_ptr(), q_ptr, sa_ptr, m, s)
+            gemm_ptrs(
+                q_ptr,
+                sa_ptr,
+                values.data_ptr(),
+                scale_bytes.data_ptr(),
+                output.data_ptr(),
+                gs_ptr,
+                m,
+                s,
+            )
 
         return attach_programs(run, quant, gemm)
 
@@ -2253,13 +2040,12 @@ def compile_sm8x_gemm(
 
         def run(source, values, scale_bytes, global_scale, output, workspace, stream):
             del global_scale, workspace
-            m = int(source.shape[0])
-            if m == 0:
+            if source.shape[0] == 0:
                 return
             gemm(
                 source,
-                _as_u8(values),
-                _as_u8(scale_bytes),
+                values,
+                scale_bytes,
                 output,
                 cuda_stream_to_int(stream),
             )
