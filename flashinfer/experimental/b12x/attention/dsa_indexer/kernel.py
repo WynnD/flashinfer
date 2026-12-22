@@ -323,7 +323,8 @@ def _to_kernel_tensor(
         if leading_dim is not None and tensor.ndim >= min_dynamic_ndim:
             shape = tuple(cute.sym_int(32) for _ in tensor.shape)
             strides = tuple(
-                1 if i == leading_dim else cute.sym_int(64) for i in range(tensor.ndim)
+                0 if int(s) == 0 else (1 if i == leading_dim else cute.sym_int(64))
+                for i, s in enumerate(tensor.stride())
             )
         else:
             shape, strides = tuple(tensor.shape), tuple(tensor.stride())
@@ -2940,7 +2941,38 @@ def _run_paged_tiled_logits_kernel_common(
         if persistent_ctas is None
         else max(1, int(persistent_ctas))
     )
-    if supertile and stream_scorer:
+    from b12x._lib.intrinsics.arch import supports_pdl as _supports_pdl
+
+    if not _supports_pdl(q_fp8.device):
+        from b12x.attention.dsa_indexer._sm80_scorer import Sm80PagedSupertileKernel
+
+        shared_pt = (
+            int(real_page_table.shape[0]) == 1 or int(real_page_table.stride(0)) == 0
+        )
+        kernel = Sm80PagedSupertileKernel(
+            q_fp8.shape[1],
+            int(tile_block_q),
+            int(tile_block_k),
+            shared_pt=shared_pt,
+        )
+        args = (
+            *common_args,
+            None
+            if active_width_kernel is None
+            else _to_kernel_tensor(active_width_kernel, cutlass.Int32, assumed_align=4),
+            Int32(source_page_offset),
+            Int32(width_tokens),
+            _to_kernel_tensor(logits, cutlass.Float32, assumed_align=4),
+            current_cuda_stream(),
+        )
+        cache_key = (
+            "sm80_supertile_v4",
+            int(tile_block_q),
+            int(tile_block_k),
+            bool(shared_pt),
+            *common_cache_key,
+        )
+    elif supertile and stream_scorer:
         stream_ctas = (
             _resolve_stream_scorer_ctas(device_index=device_index, q_rows=rows)
             if stream_ctas is None

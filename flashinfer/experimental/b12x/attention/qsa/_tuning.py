@@ -267,6 +267,7 @@ def _validate_query(
             q_heads=query.q_heads,
             kv_heads=query.kv_heads,
             enabled=True,
+            device=_device,
         )
     ):
         raise ValueError(

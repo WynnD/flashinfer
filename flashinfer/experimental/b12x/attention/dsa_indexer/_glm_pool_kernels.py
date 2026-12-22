@@ -5,6 +5,8 @@
 import triton
 import triton.language as tl
 
+from b12x._lib.utils.fp8_sw import f32_to_e4m3fn_u8 as _f32_to_e4m3fn_u8
+
 
 @triton.jit
 def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
@@ -41,6 +43,7 @@ def _fwht_quant_kernel(
     SCALE_WEIGHTS: tl.constexpr,
     WEIGHT_NORM: tl.constexpr,
     HADAMARD: tl.constexpr = True,
+    STORE_U8: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     row = pid * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -66,11 +69,18 @@ def _fwht_quant_kernel(
     absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
     scale = tl.exp2(tl.ceil(tl.log2(absmax / FP8_MAX)))
     quantized = tl.minimum(tl.maximum(x / scale[:, None], -FP8_MAX), FP8_MAX)
-    tl.store(
-        q_out + row[:, None] * HEAD_DIM + dim[None, :],
-        quantized,
-        mask=row_mask[:, None],
-    )
+    if STORE_U8:
+        tl.store(
+            q_out + row[:, None] * HEAD_DIM + dim[None, :],
+            _f32_to_e4m3fn_u8(quantized),
+            mask=row_mask[:, None],
+        )
+    else:
+        tl.store(
+            q_out + row[:, None] * HEAD_DIM + dim[None, :],
+            quantized,
+            mask=row_mask[:, None],
+        )
     tl.store(scale_out + row, scale, mask=row_mask)
     if SCALE_WEIGHTS:
         weight = tl.load(weights + row, mask=row_mask, other=0.0).to(tl.float32)
@@ -94,6 +104,7 @@ def _write_pool(
     FP8_MAX: tl.constexpr,
     HADAMARD: tl.constexpr = True,
     POWER_OF_TWO_SCALE: tl.constexpr = True,
+    STORE_U8: tl.constexpr = False,
 ):
     x = x.to(tl.bfloat16).to(tl.float32)
     if HADAMARD:
@@ -112,7 +123,14 @@ def _write_pool(
     page_bytes = page * page_stride_bytes.to(tl.int64)
     k_offsets = page_bytes + offset * HEAD_DIM + dim.to(tl.int64)
     scale_byte_offset = page_bytes + PAGE_SIZE * HEAD_DIM + offset * 4
-    tl.store(cache_fp8 + k_offsets, quantized, mask=dim_mask & write_mask)
+    if STORE_U8:
+        tl.store(
+            cache_fp8 + k_offsets,
+            _f32_to_e4m3fn_u8(quantized),
+            mask=dim_mask & write_mask,
+        )
+    else:
+        tl.store(cache_fp8 + k_offsets, quantized, mask=dim_mask & write_mask)
     tl.store(cache_fp32 + scale_byte_offset // 4, scale, mask=write_mask)
 
 
@@ -144,6 +162,7 @@ def _decode_update_kernel(
     FP8_MAX: tl.constexpr,
     BLOCK_D: tl.constexpr,
     PACKED_MAIN_SLOTS: tl.constexpr,
+    STORE_U8: tl.constexpr = False,
 ):
     request = tl.program_id(0)
     state_slot = tl.load(state_slots + request).to(tl.int64)
@@ -231,6 +250,7 @@ def _decode_update_kernel(
             PAGE_SIZE,
             HEAD_DIM,
             FP8_MAX,
+            STORE_U8=STORE_U8,
         )
         base = state_slot * tail_stride_0 + physical_slot * tail_stride_2
         tl.store(tail + base + dim, current_key, mask=dim_mask)
@@ -265,6 +285,7 @@ def _prefill_pool_kernel(
     TAIL_CAPACITY: tl.constexpr,
     FP8_MAX: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    STORE_U8: tl.constexpr = False,
 ):
     request = request_offset + tl.program_id(0)
     pool_ordinal = tl.program_id(1)
@@ -373,6 +394,7 @@ def _prefill_pool_kernel(
         PAGE_SIZE,
         HEAD_DIM,
         FP8_MAX,
+        STORE_U8=STORE_U8,
     )
 
 

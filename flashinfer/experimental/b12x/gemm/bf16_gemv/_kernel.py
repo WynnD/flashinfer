@@ -38,6 +38,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+from b12x._lib.intrinsics.arch import supports_v8_global_load
 from b12x._lib.intrinsics.reduction import warp_reduce
 from b12x._lib.program_cache import program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
@@ -65,6 +66,10 @@ def _flat(pointer: cute.Pointer):
 
 @dsl_user_op
 def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
+    if not supports_v8_global_load():
+        lo = ld_global_v4_u32(ptr, loc=loc, ip=ip)
+        hi = ld_global_v4_u32(ptr + Int64(16), loc=loc, ip=ip)
+        return (*lo, *hi)
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(ptr).ir_value(loc=loc, ip=ip)],
@@ -83,6 +88,10 @@ def _ld_global_v8_b32(ptr: Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
+    if not supports_v8_global_load():
+        lo = ld_global_nc_v4_u32_pure(ptr, loc=loc, ip=ip)
+        hi = ld_global_nc_v4_u32_pure(ptr + Int64(16), loc=loc, ip=ip)
+        return (*lo, *hi)
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(ptr).ir_value(loc=loc, ip=ip)],
@@ -101,6 +110,36 @@ def _ld_global_nc_v8_b32(ptr: Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def _ld_global_nc_noalloc_evict_first_v8_f32(ptr: Int64, *, loc=None, ip=None):
+    if not supports_v8_global_load():
+        res_lo = llvm.inline_asm(
+            llvm.StructType.get_literal([T.f32()] * 4),
+            [Int64(ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.L1::no_allocate.v4.f32 {$0, $1, $2, $3}, [$4];",
+            "=f,=f,=f,=f,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        res_hi = llvm.inline_asm(
+            llvm.StructType.get_literal([T.f32()] * 4),
+            [Int64(ptr + Int64(16)).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.L1::no_allocate.v4.f32 {$0, $1, $2, $3}, [$4];",
+            "=f,=f,=f,=f,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            Float32(llvm.extractvalue(T.f32(), res_lo, [i], loc=loc, ip=ip))
+            for i in range(4)
+        ) + tuple(
+            Float32(llvm.extractvalue(T.f32(), res_hi, [i], loc=loc, ip=ip))
+            for i in range(4)
+        )
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32()] * 8),
         [Int64(ptr).ir_value(loc=loc, ip=ip)],

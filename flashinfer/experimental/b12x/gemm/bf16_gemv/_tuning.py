@@ -188,9 +188,19 @@ def _torch_eligible(query):
     )
 
 
-def _prefill_eligible(query):
+def _device_supports_tma(device) -> bool:
+    if device is None:
+        return True
+    from b12x._lib.intrinsics.arch import target_compute_capability
+
+    cap = target_compute_capability(device)
+    return cap is None or cap[0] >= 9
+
+
+def _prefill_eligible(query, device=None):
     return (
-        query.bias_dtype is None
+        _device_supports_tma(device)
+        and query.bias_dtype is None
         and query.source_dtype == query.weight_dtype == "bfloat16"
         and query.in_features % 64 == 0
         and query.source_contiguous
@@ -373,7 +383,7 @@ def _sm121_wide_lm_tc_split2(query, sm121: bool) -> bool:
 
 
 def _sm121_dense_prefill_default(
-    query, sm121: bool, weight_bytes: int
+    query, sm121: bool, weight_bytes: int, device=None
 ) -> GemvConfig | None:
     """On SM121 (48 SMs, 24 MiB L2, LPDDR5X), DRAM-bound M=17..256 BF16
     projections beat cuBLAS through Bf16PrefillKernel:
@@ -382,7 +392,7 @@ def _sm121_dense_prefill_default(
     - 8 MiB <= weight_bytes < 32 MiB (1024 <= N <= 8192, K >= 1024, M=17..192):
       default prefill_tile=None enables evict-first streaming below the 32 MiB
       explicit-tile threshold."""
-    if not (sm121 and _prefill_eligible(query) and query.in_features >= 1024):
+    if not (sm121 and _prefill_eligible(query, device) and query.in_features >= 1024):
         return None
     if (
         weight_bytes >= (32 << 20)
@@ -455,12 +465,12 @@ def _small_n_excludes_torch(query, weight_bytes: int, sm_count: int | None) -> b
     )
 
 
-def _wide_lm_head_excludes_torch(query, sm_count: int | None) -> bool:
+def _wide_lm_head_excludes_torch(query, sm_count: int | None, device=None) -> bool:
     """Prune cuBLASLt Kernel2 for wide-N LM head M=17..64 when Bf16PrefillKernel is eligible (SM120 >=128 SMs)."""
     return (
         sm_count is not None
         and sm_count >= 128
-        and _prefill_eligible(query)
+        and _prefill_eligible(query, device)
         and _prefill_tile_fits_grid_y(query.out_features, None)
         and query.out_features >= 32768
         and 17 <= query.max_rows <= 64
@@ -474,7 +484,7 @@ def default_config(query, device):
     k5120_router = query.in_features == 5120 and query.out_features in (32, 384, 512)
     weight_bytes = _weight_bytes(query)
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes, sm_count)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count, device)
     small_m_tc_bounds = (
         weight_bytes <= (128 << 20)
         if (sm_count is not None and sm_count >= 128)
@@ -587,7 +597,7 @@ def default_config(query, device):
             )
             return GemvConfig(backend="prefill", prefill_tile=opt_tile)
         return GemvConfig(backend="prefill", prefill_tile=None)
-    sm121_prefill_cfg = _sm121_dense_prefill_default(query, sm121, weight_bytes)
+    sm121_prefill_cfg = _sm121_dense_prefill_default(query, sm121, weight_bytes, device)
     if sm121_prefill_cfg is not None:
         return sm121_prefill_cfg
     # On SM121 (48 SMs), single-launch TC-GEMV beats 2-kernel cuBLASLt on
@@ -815,7 +825,7 @@ def validate_config(query, config, device):
         return
     if config.backend == "torch" and _torch_eligible(query):
         return
-    if config.backend == "prefill" and _prefill_eligible(query):
+    if config.backend == "prefill" and _prefill_eligible(query, device):
         if (
             config.prefill_evict_b is not None
             and type(config.prefill_evict_b) is not bool
@@ -867,7 +877,7 @@ def _parameters(query, device):
         for tile in candidate_prefill_tiles
         if _prefill_tile_fits_grid_y(query.out_features, tile)
     )
-    if _prefill_eligible(query) and prefill_tiles:
+    if _prefill_eligible(query, device) and prefill_tiles:
         backends.append("prefill")
     if _torch_eligible(query):
         backends.append("torch")
@@ -940,7 +950,7 @@ def _parameters(query, device):
     )
 
     small_n_no_torch = _small_n_excludes_torch(query, weight_bytes, sm_count)
-    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count)
+    wide_lm_no_torch = _wide_lm_head_excludes_torch(query, sm_count, device)
     small_m_tc_bounds = (
         weight_bytes <= (128 << 20)
         if (sm_count is not None and sm_count >= 128)

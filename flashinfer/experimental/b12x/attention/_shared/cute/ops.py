@@ -3,6 +3,7 @@ from typing import Callable, Optional
 
 import cutlass
 import cutlass.cute as cute
+from b12x._lib.intrinsics.arch import supports_fmax3, target_sm_version
 
 from cutlass import Float32, const_expr
 from cutlass._mlir.dialects import nvvm
@@ -80,6 +81,9 @@ def fmax(
     loc=None,
     ip=None,
 ) -> Float32:
+    if c is not None and not supports_fmax3():
+        ab = fmax(a, b, loc=loc, ip=ip)
+        return fmax(ab, c, loc=loc, ip=ip)
     args = (
         Float32(a).ir_value(loc=loc, ip=ip),
         Float32(b).ir_value(loc=loc, ip=ip),
@@ -102,7 +106,7 @@ def fmax_reduce(
     init_val: float | Float32 | None = None,
     arch: cutlass.Constexpr[int] = 80,
 ) -> Float32:
-    if const_expr(arch < 100 or cute.size(x.shape) % 8 != 0):
+    if const_expr(target_sm_version(arch) < 100 or cute.size(x.shape) % 8 != 0):
         res = cute.make_rmem_tensor(x.shape, Float32)
         res.store(x)
         local_max = [res[0], res[1], res[2], res[3]]
@@ -147,7 +151,7 @@ def fadd_reduce(
     init_val: float | Float32 | None = None,
     arch: cutlass.Constexpr[int] = 80,
 ) -> Float32:
-    if const_expr(arch < 100 or cute.size(x.shape) % 8 != 0):
+    if const_expr(target_sm_version(arch) < 100 or cute.size(x.shape) % 8 != 0):
         if const_expr(init_val is None):
             init_val = Float32.zero
         return x.reduce(cute.ReductionOp.ADD, init_val, 0)

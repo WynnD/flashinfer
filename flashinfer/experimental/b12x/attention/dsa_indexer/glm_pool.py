@@ -13,6 +13,7 @@ import triton
 
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compile_plan import load_programs
+from b12x._lib.intrinsics.arch import supports_native_fp8
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import (
     FrozenMapping,
@@ -61,10 +62,12 @@ def _meta(query):
 
 
 @program_cache(scope="preparation")
-def compile_pool(payload, ordinal):
+def compile_pool(payload, ordinal, store_u8: bool | None = None):
     query = PoolQuery(**dict(payload))
+    if store_u8 is None:
+        store_u8 = not supports_native_fp8(ordinal)
     bf16 = _Pointer(torch.bfloat16)
-    fp8 = _Pointer(torch.float8_e4m3fn)
+    fp8 = _Pointer(torch.uint8 if store_u8 else torch.float8_e4m3fn)
     fp32 = _Pointer(torch.float32)
     i32, i64 = _Pointer(torch.int32), _Pointer(torch.int64)
     with torch.cuda.device(ordinal):
@@ -82,6 +85,7 @@ def compile_pool(payload, ordinal):
                     True,
                     1 / 64,
                     query.hadamard,
+                    store_u8,
                     num_warps=1,
                     grid=(triton.cdiv(query.rows, 4),),
                 ),
@@ -101,6 +105,7 @@ def compile_pool(payload, ordinal):
                     *scalar,
                     *_meta(query),
                     True,
+                    store_u8,
                     num_warps=4,
                     grid=(query.requests,),
                 ),
@@ -110,6 +115,7 @@ def compile_pool(payload, ordinal):
             0,
             *scalar,
             *_meta(query),
+            store_u8,
             num_warps=4,
             grid=(query.requests, triton.cdiv(query.rows, 4)),
         )
@@ -220,6 +226,7 @@ def _validate_pool(cache, tail, state_slots, starts, key, gate, ape, slots, posi
 class _State:
     query: PoolQuery
     programs: tuple
+    store_u8: bool = False
 
     def quantize(self, source, output, scales, weights):
         _validate_quant(source, output, scales, weights)
@@ -227,7 +234,7 @@ class _State:
             raise ValueError("GLM query shape differs from preparation")
         self.programs[0][(triton.cdiv(self.query.rows, 4), 1, 1)](
             source,
-            output,
+            output.view(torch.uint8) if self.store_u8 else output,
             scales,
             weights,
             self.query.rows,
@@ -237,6 +244,7 @@ class _State:
             True,
             1 / 64,
             self.query.hadamard,
+            self.store_u8,
         )
 
     def update(
@@ -255,7 +263,7 @@ class _State:
         ):
             raise ValueError("GLM pool shape or strides differ from preparation")
         pointers = (
-            cache.view(torch.float8_e4m3fn),
+            cache if self.store_u8 else cache.view(torch.float8_e4m3fn),
             cache.view(torch.float32),
             tail,
             state_slots,
@@ -269,10 +277,12 @@ class _State:
         page_stride, *strides = q.strides
         scalar = (page_stride, q.model_block_size, q.parent_stride_pages, *strides)
         if q.mode == "decode":
-            self.programs[0][(q.requests, 1, 1)](*pointers, *scalar, *_meta(q), True)
+            self.programs[0][(q.requests, 1, 1)](
+                *pointers, *scalar, *_meta(q), True, self.store_u8
+            )
         else:
             self.programs[0][(q.requests, triton.cdiv(q.rows, 4), 1)](
-                *pointers, 0, *scalar, *_meta(q)
+                *pointers, 0, *scalar, *_meta(q), self.store_u8
             )
             self.programs[1][(q.requests, 1, 1)](
                 tail,
@@ -289,6 +299,21 @@ class _State:
             )
 
 
+def _resolve_store_u8(detected) -> bool:
+    return not supports_native_fp8(
+        detected.identity if detected.identity is not None else detected.ordinal
+    )
+
+
+def _materialize_state(query, payload, detected):
+    store_u8 = _resolve_store_u8(detected)
+    return _State(
+        query,
+        load_programs(compile_pool(payload, detected.ordinal, store_u8=store_u8)),
+        store_u8=store_u8,
+    )
+
+
 def _plan(query, device):
     payload = _CONTRACT.encode_query(query)
     return Plan(
@@ -300,11 +325,12 @@ def _plan(query, device):
                 "b12x.attention.dsa_indexer.glm_pool:compile_pool",
                 payload,
                 CompileJob.DEVICE_ORDINAL,
+                store_u8=_resolve_store_u8(detected),
             ),
         ),
         _memory_requirements=lambda config, detected: MemoryRequirements(),
-        _materialize=lambda selection, detected: _State(
-            query, load_programs(compile_pool(payload, detected.ordinal))
+        _materialize=lambda selection, detected: _materialize_state(
+            query, payload, detected
         ),
         _device=device,
     )

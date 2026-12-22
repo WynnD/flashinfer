@@ -27,6 +27,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint8, Uint32, const_expr
 from cutlass.cutlass_dsl import Int64
 
+from b12x._lib.intrinsics.arch import supports_pdl
 from b12x._lib.intrinsics.conversion import (
     cvt_e2m1x8_f32,
     cvt_f32_to_e4m3,
@@ -268,7 +269,8 @@ class PagedKVWriteKernel:
                         dst_sf,
                     )
         cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(supports_pdl()):
+            cute.arch.griddepcontrol_launch_dependents()
 
     def _load(self, src: Int64):
         """This thread's source vector: 8 BF16 values, or 16 for FP8 / NVFP4."""

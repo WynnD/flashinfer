@@ -419,6 +419,7 @@ def test_offline_compile_identity_matches_parent_without_cuda_probing(monkeypatc
     monkeypatch.setattr(compiler, "_OFFLINE_CUTE_NO_JIT", False)
     compiler._configure_offline_compile_target(7, (12, 1), 48)
     assert compiler._device_arch_key(7) == ("cuda", (12, 1), 48)
+    assert compiler._device_arch_key(None) == ("cuda", (12, 1), 48)
     with pytest.raises(RuntimeError, match="cannot change"):
         compiler._configure_offline_compile_target(7, (12, 0), 48)
 

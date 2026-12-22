@@ -28,6 +28,8 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.intrinsics.arch import supports_v8_global_load
+
 
 # =============================================================================
 # PTX Intrinsics - Cluster Operations
@@ -553,7 +555,11 @@ def ld_global_nc_evict_v4_u32(
 def ld_global_nc_evict_v8_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
-    """Load 256 bits from global memory via non-coherent cache with L2 evict-first hint."""
+    """Load 256 bits from global memory via non-coherent cache with evict-first hint."""
+    if not supports_v8_global_load():
+        lo = ld_global_nc_evict_v4_u32(base_ptr, loc=loc, ip=ip)
+        hi = ld_global_nc_evict_v4_u32(base_ptr + Int64(16), loc=loc, ip=ip)
+        return (*lo, *hi)
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
@@ -711,7 +717,11 @@ def ld_global_evict_v4_u32(
 def ld_global_evict_v8_u32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
-    """Load 256 bits from coherent global memory with L2 evict-first hint."""
+    """Load 256 bits from coherent global memory with evict-first hint."""
+    if not supports_v8_global_load():
+        lo = ld_global_evict_v4_u32(base_ptr, loc=loc, ip=ip)
+        hi = ld_global_evict_v4_u32(base_ptr + Int64(16), loc=loc, ip=ip)
+        return (*lo, *hi)
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
@@ -2035,7 +2045,41 @@ def ld_global_nc_noalloc_evict_first_v4_u32(
 def ld_global_nc_noalloc_evict_first_v8_b32(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
-    """Load 256 bits via the read-only path with L1::no_allocate and L2::evict_first."""
+    """Load 256 bits via the read-only path with L1::no_allocate and L2::evict_first.
+
+    Below SM100, falls back to two 128-bit ``v4`` loads with ``L1::no_allocate``
+    only (inline ``.L2::evict_first`` on ``ld.global`` requires SM100+/PTX 8.8+).
+    """
+    if not supports_v8_global_load():
+        res_lo = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.L1::no_allocate.v4.b32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        res_hi = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int64(base_ptr + Int64(16)).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.L1::no_allocate.v4.b32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            Uint32(llvm.extractvalue(T.i32(), res_lo, [i], loc=loc, ip=ip))
+            for i in range(4)
+        ) + tuple(
+            Uint32(llvm.extractvalue(T.i32(), res_hi, [i], loc=loc, ip=ip))
+            for i in range(4)
+        )
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],

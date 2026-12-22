@@ -80,10 +80,18 @@ def use_selected_forward_fp8(
     q_heads: int,
     kv_heads: int,
     enabled: bool | None = None,
+    device: object = None,
 ) -> bool:
     """Resolve the direct kernel choice at declaration or for an unprepared call."""
     if not fp8_kv or head_dim != 256 or q_heads // kv_heads > 16:
         return False
+    if device is not None:
+        from b12x._lib.intrinsics.arch import target_compute_capability
+
+        # _FP8SelectedPositionPagedForwardKernel emits SM120 MXFP8 block-scaled MMA.
+        cap = target_compute_capability(device)
+        if cap is not None and cap < (12, 0):
+            return False
     return (
         paged_control("B12X_SELECTED_FORWARD_FP8", "0") == "1"
         if enabled is None

@@ -1286,11 +1286,22 @@ def _call_cute_compile(
     *,
     compile_spec: KernelCompileSpec | None,
     cache_key: str,
+    device_arch: tuple[object, ...] | None = None,
 ) -> Any:
+    from .intrinsics.arch import compile_target_capability
+
+    target_cap = (
+        device_arch[1]
+        if device_arch is not None
+        and len(device_arch) >= 2
+        and isinstance(device_arch[1], tuple)
+        else None
+    )
     if _OFFLINE_CUTE_NO_JIT:
         kwargs = {**kwargs, "no_jit_engine": True}
     if not _cute_compile_progress_enabled():
-        return compile_callable(func, *args, **kwargs)
+        with compile_target_capability(target_cap):
+            return compile_callable(func, *args, **kwargs)
 
     global _COMPILE_PROGRESS_COUNT
     global _COMPILE_PROGRESS_TOTAL_SECONDS
@@ -1317,7 +1328,8 @@ def _call_cute_compile(
     )
     started = time.perf_counter()
     try:
-        compiled = compile_callable(func, *args, **kwargs)
+        with compile_target_capability(target_cap):
+            compiled = compile_callable(func, *args, **kwargs)
     except BaseException as exc:
         elapsed = time.perf_counter() - started
         with _COMPILE_PROGRESS_LOCK:
@@ -1484,7 +1496,11 @@ def _effective_sm_cap(device_ordinal: int | None) -> int | None:
 
 def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | None:
     """Memoize compatible CUDA hardware, excluding physical identity and labels."""
-    index = None if device_ordinal is None else int(device_ordinal)
+    index = (
+        _OFFLINE_COMPILE_DEVICE_ORDINAL
+        if device_ordinal is None
+        else int(device_ordinal)
+    )
     key = None if index is None else _DEVICE_ARCH_KEYS.get(index)
     if key is None:
         try:
@@ -2643,6 +2659,7 @@ def compile(
                 call_kwargs,
                 compile_spec=compile_spec,
                 cache_key=cache_key,
+                device_arch=payload[4],
             )
             store_context = (
                 nullcontext() if _OFFLINE_CUTE_NO_JIT else suppress(Exception)
@@ -2686,6 +2703,7 @@ def compile(
         call_kwargs,
         compile_spec=compile_spec,
         cache_key=cache_key,
+        device_arch=payload[4],
     )
     if disk_cache_enabled:
         store_context = nullcontext() if _OFFLINE_CUTE_NO_JIT else suppress(Exception)

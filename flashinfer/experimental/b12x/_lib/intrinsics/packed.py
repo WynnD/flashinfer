@@ -23,6 +23,8 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from b12x._lib.intrinsics.arch import fp8_bf16_cvt_tier, supports_bf16x2_alu
+
 
 # =============================================================================
 # Half2 SIMD Intrinsics
@@ -175,11 +177,16 @@ def half2_to_float2_scaled(
 @dsl_user_op
 def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Multiply two BFloat2 values element-wise: (a.x*b.x, a.y*b.y)."""
+    ptx = (
+        "mul.bf16x2 $0, $1, $2;"
+        if supports_bf16x2_alu()
+        else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            mul.rn.f32 r0, fa0, fb0;\n            mul.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "mul.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -353,11 +360,16 @@ def cvt_bf16x2x2_to_e4m3x4(lo: Uint32, hi: Uint32, *, loc=None, ip=None) -> Uint
 @dsl_user_op
 def bfloat2_add(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Add two BFloat2 values element-wise: (a.x+b.x, a.y+b.y)."""
+    ptx = (
+        "add.bf16x2 $0, $1, $2;"
+        if supports_bf16x2_alu()
+        else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            add.rn.f32 r0, fa0, fb0;\n            add.rn.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "add.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -529,19 +541,77 @@ def mxfp8_pair_to_bf16x2_sm120(
     )
 
 
+_SW_FP8X4_TO_BF16X2X2_PTX = """
+{
+    .reg .u32 b0, b1, b2, b3, s0, s1, s2, s3, em0, em1, em2, em3;
+    .reg .u32 n0, n1, n2, n3, r0, r1, r2, r3;
+    .reg .f32 f0, f1, f2, f3;
+    .reg .pred p0, p1, p2, p3, q0, q1, q2, q3;
+
+    // Extract 4 bytes
+    and.b32 b0, $2, 0xFF;
+    bfe.u32 b1, $2, 8, 8;
+    bfe.u32 b2, $2, 16, 8;
+    shr.u32 b3, $2, 24;
+
+    // Byte 0 -> r0 (low 16 bits)
+    and.b32 s0, b0, 0x80; shl.b32 s0, s0, 8;
+    and.b32 em0, b0, 0x7F;
+    shl.b32 n0, em0, 4; add.u32 n0, n0, 0x3C00;
+    cvt.rn.f32.u32 f0, em0; mul.f32 f0, f0, 0f3B000000; mov.b32 r0, f0; shr.u32 r0, r0, 16;
+    setp.lt.u32 p0, em0, 8;
+    setp.eq.u32 q0, em0, 0x7F;
+    selp.u32 r0, r0, n0, p0;
+    selp.u32 r0, 0x7FC0, r0, q0;
+    or.b32 r0, r0, s0;
+
+    // Byte 1 -> r1 (low 16 bits)
+    and.b32 s1, b1, 0x80; shl.b32 s1, s1, 8;
+    and.b32 em1, b1, 0x7F;
+    shl.b32 n1, em1, 4; add.u32 n1, n1, 0x3C00;
+    cvt.rn.f32.u32 f1, em1; mul.f32 f1, f1, 0f3B000000; mov.b32 r1, f1; shr.u32 r1, r1, 16;
+    setp.lt.u32 p1, em1, 8;
+    setp.eq.u32 q1, em1, 0x7F;
+    selp.u32 r1, r1, n1, p1;
+    selp.u32 r1, 0x7FC0, r1, q1;
+    or.b32 r1, r1, s1;
+    prmt.b32 $0, r0, r1, 0x5410;
+
+    // Byte 2 -> r2 (low 16 bits)
+    and.b32 s2, b2, 0x80; shl.b32 s2, s2, 8;
+    and.b32 em2, b2, 0x7F;
+    shl.b32 n2, em2, 4; add.u32 n2, n2, 0x3C00;
+    cvt.rn.f32.u32 f2, em2; mul.f32 f2, f2, 0f3B000000; mov.b32 r2, f2; shr.u32 r2, r2, 16;
+    setp.lt.u32 p2, em2, 8;
+    setp.eq.u32 q2, em2, 0x7F;
+    selp.u32 r2, r2, n2, p2;
+    selp.u32 r2, 0x7FC0, r2, q2;
+    or.b32 r2, r2, s2;
+
+    // Byte 3 -> r3 (low 16 bits)
+    and.b32 s3, b3, 0x80; shl.b32 s3, s3, 8;
+    and.b32 em3, b3, 0x7F;
+    shl.b32 n3, em3, 4; add.u32 n3, n3, 0x3C00;
+    cvt.rn.f32.u32 f3, em3; mul.f32 f3, f3, 0f3B000000; mov.b32 r3, f3; shr.u32 r3, r3, 16;
+    setp.lt.u32 p3, em3, 8;
+    setp.eq.u32 q3, em3, 0x7F;
+    selp.u32 r3, r3, n3, p3;
+    selp.u32 r3, 0x7FC0, r3, q3;
+    or.b32 r3, r3, s3;
+    prmt.b32 $1, r2, r3, 0x5410;
+}
+"""
+
+
 @dsl_user_op
 def fp8x4_e4m3_to_bfloat2x2_native_sm120(
     packed: Uint32, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32]:
-    """Widen four packed E4M3 values with SM120a's direct BF16 conversion.
-
-    ``cvt.rn.bf16x2.e4m3x2`` requires PTX ISA 9.2 and an architecture-specific
-    SM120 target. Callers must therefore keep this helper behind an SM120-only
-    compiled entry instead of using it in a portable kernel specialization.
-    """
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+    """Widen four packed E4M3 values to two BF16x2 registers (SM120a native, SM89+ f16x2, or SM80/SM86 software PTX)."""
+    tier = fp8_bf16_cvt_tier()
+    if tier == "sm89":
+        return fp8x4_e4m3_to_bfloat2x2_via_f16(packed, loc=loc, ip=ip)
+    ptx = (
         """
         {
             .reg .b16 e01, e23;
@@ -549,7 +619,14 @@ def fp8x4_e4m3_to_bfloat2x2_native_sm120(
             cvt.rn.bf16x2.e4m3x2 $0, e01;
             cvt.rn.bf16x2.e4m3x2 $1, e23;
         }
-        """,
+        """
+        if tier == "sm120"
+        else _SW_FP8X4_TO_BF16X2X2_PTX
+    )
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        ptx,
         "=r,=r,r",
         has_side_effects=False,
         is_align_stack=False,
@@ -1064,11 +1141,16 @@ def bfloat2_habs2(x: Uint32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def bfloat2_hmax2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """BFloat16x2 max - element-wise max of 2 bf16 pairs."""
+    ptx = (
+        "max.bf16x2 $0, $1, $2;"
+        if supports_bf16x2_alu()
+        else "\n        {\n            .reg .b32 a_lo, a_hi, b_lo, b_hi;\n            .reg .f32 fa0, fa1, fb0, fb1, r0, r1;\n            shl.b32 a_lo, $1, 16;\n            and.b32 a_hi, $1, 0xFFFF0000;\n            shl.b32 b_lo, $2, 16;\n            and.b32 b_hi, $2, 0xFFFF0000;\n            mov.b32 fa0, a_lo;\n            mov.b32 fa1, a_hi;\n            mov.b32 fb0, b_lo;\n            mov.b32 fb1, b_hi;\n            max.f32 r0, fa0, fb0;\n            max.f32 r1, fa1, fb1;\n            cvt.rn.bf16x2.f32 $0, r1, r0;\n        }\n        "
+    )
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "max.bf16x2 $0, $1, $2;",
+            ptx,
             "=r,r,r",
             has_side_effects=False,
             is_align_stack=False,

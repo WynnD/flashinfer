@@ -424,6 +424,7 @@ class Caps:
                 q_heads=int(self.q_heads),
                 kv_heads=int(self.kv_heads),
                 enabled=True,
+                device=self.device,
             )
         ):
             raise ValueError(
@@ -1470,6 +1471,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
             q_heads=caps.q_heads,
             kv_heads=caps.kv_heads,
             enabled=caps.selected_forward_fp8,
+            device=caps.device,
         ),
         q_dtype=str(caps.dtype).removeprefix("torch."),
         kv_dtype=caps.kv_format,

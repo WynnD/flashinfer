@@ -19,6 +19,8 @@ from b12x._lib.compile_plan import (
     launch_triton,
     register_native_triton_jit,
 )
+from b12x._lib.intrinsics.arch import supports_native_fp8
+from b12x._lib.utils.fp8_sw import f32_to_e4m3fn_u8 as _f32_to_e4m3fn_u8
 
 from ..paged._selected_forward_config import (
     is_page_token_head_layout as _is_page_token_head_layout,
@@ -64,6 +66,7 @@ def _write_fp8_block128_kv_kernel(
     amax_floor,
     HEAD_DIM: tl.constexpr,
     GROUP: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1).to(tl.int64)
@@ -108,12 +111,16 @@ def _write_fp8_block128_kv_kernel(
         rounded = ((scale_bits + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
         scale = tl.where(scale == scale, rounded, scale)
         quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-        quant = tl.clamp(
+        scaled_x = tl.clamp(
             x * quant_scale, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
-        ).to(tl.float8e4nv)
+        )
+        if SOFTWARE_FP8:
+            quant_u8 = _f32_to_e4m3fn_u8(scaled_x)
+        else:
+            quant_u8 = scaled_x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
         tl.store(
             k_dst_base + group * GROUP + cols,
-            quant.to(tl.uint8, bitcast=True),
+            quant_u8,
         )
         tl.store(k_scale_base + group, scale)
 
@@ -147,12 +154,16 @@ def _write_fp8_block128_kv_kernel(
         rounded = ((scale_bits + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
         scale = tl.where(scale == scale, rounded, scale)
         quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-        quant = tl.clamp(
+        scaled_x = tl.clamp(
             x * quant_scale, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL
-        ).to(tl.float8e4nv)
+        )
+        if SOFTWARE_FP8:
+            quant_u8 = _f32_to_e4m3fn_u8(scaled_x)
+        else:
+            quant_u8 = scaled_x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
         tl.store(
             v_dst_base + group * GROUP + cols,
-            quant.to(tl.uint8, bitcast=True),
+            quant_u8,
         )
         tl.store(v_scale_base + group, scale)
 
@@ -204,6 +215,7 @@ def _kernel_args(
     kwargs: dict[str, object] = {
         "HEAD_DIM": head_dim,
         "GROUP": _FP8_BLOCK128_GROUP,
+        "SOFTWARE_FP8": not supports_native_fp8(key.device),
         "num_warps": 1,
     }
     return grid, args, kwargs
