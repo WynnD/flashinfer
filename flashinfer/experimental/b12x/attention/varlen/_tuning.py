@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from b12x._lib.gating import is_sm8x_arch
 from b12x.preparation._efficiency import (
     capture_autotune_effort,
 )
@@ -96,6 +97,10 @@ def _is_sm121_device(device: DeviceIdentity | None) -> bool:
     return device is not None and device.compute_capability == (12, 1)
 
 
+def _is_sm8x_device(device: DeviceIdentity | None) -> bool:
+    return device is not None and is_sm8x_arch(device.compute_capability)
+
+
 def _is_sm121_aligned_causal_dims(query: VarlenAttentionQuery) -> bool:
     return (
         32 <= query.q_head_dim <= 128
@@ -113,6 +118,25 @@ def _default_config(
         return VarlenAttentionConfig(
             tile_m=query.block_tile_m, tile_n=query.block_tile_n
         )
+    if _is_sm8x_device(device):
+        # SM8x (Ampere/Ada) has at most ~100 KiB of SMEM per SM. Small tiles keep
+        # per-CTA SMEM low enough for multiple resident CTAs per SM.
+        if query.q_head_dim <= 128 or (
+            query.q_head_dim == 192 and query.v_head_dim <= 128
+        ):
+            # (64, 32) keeps SMEM <= 45 KiB (44 KiB Q/K/V + 1 KiB header alignment)
+            # for 2-3 CTAs/SM; measured 58-61.4 TFLOP/s on RTX 3090 vs 41-44 TFLOP/s
+            # at (128, 64).
+            tile_m, tile_n = 64, 32
+        elif query.q_head_dim == 256:
+            # (64, 16) keeps SMEM at 49 KiB (48 KiB Q/K/V + 1 KiB header alignment)
+            # for 2 CTAs/SM; measured 48.3 TFLOP/s vs 39.8 TFLOP/s at (64, 48).
+            tile_m, tile_n = 64, 16
+        else:
+            raise ValueError(f"unsupported contiguous head_dim={query.q_head_dim}")
+        v_width = (query.v_head_dim + 15) // 16 * 16
+        tile_m, tile_n = _clamp_default_to_accum_budget(tile_m, tile_n, v_width)
+        return VarlenAttentionConfig(tile_m=tile_m, tile_n=tile_n)
     is_sm121 = _is_sm121_device(device)
     is_sm121_flash = is_sm121 and not query.block_sparse and query.math_mode == "flash"
     # On SM121, a causal flash query whose tile_m=64 grid fits inside a single
@@ -286,7 +310,8 @@ def _tuning_parameters(
             autotune_effort=query.autotune_effort,
         )
     # ContiguousAttentionForwardKernel.can_implement and __call__ bound shared
-    # memory to SM120 capacity; keep parameter-space bounds aligned with it.
+    # memory to the 99 KiB SM120/SM86/SM89 per-CTA opt-in capacity (conservative
+    # for SM80); keep parameter-space bounds aligned with it.
     capacity = utils.get_smem_capacity_in_bytes("sm_120")
     q_width = (query.q_head_dim + 15) // 16 * 16
     v_width = (query.v_head_dim + 15) // 16 * 16

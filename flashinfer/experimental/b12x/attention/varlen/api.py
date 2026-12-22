@@ -157,8 +157,8 @@ def run_out(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM80/SM86/SM89 (Ampere/Ada) and SM120/SM121 (Blackwell) with nvidia-cutlass-dsl >= 4.6.0."""
+    return default_is_supported(device, requires=META.requires, allow_sm8x=True)
 
 
 __all__ = [

@@ -1527,6 +1527,24 @@ def _device_arch_key(device_ordinal: int | None = None) -> tuple[object, ...] | 
     return key
 
 
+def current_compile_arch_key(
+    device_ordinal: int | None = None,
+) -> tuple[object, ...] | None:
+    """Return the compile target arch key for ``device_ordinal`` or the active target."""
+    ordinal = (
+        _current_device_ordinal() if device_ordinal is None else int(device_ordinal)
+    )
+    return _device_arch_key(ordinal)
+
+
+def is_sm8x_compile_target(device_ordinal: int | None = None) -> bool:
+    """Return True when the active compile target is SM8x (Ampere/Ada, no TMA)."""
+    from .gating import is_sm8x_arch
+
+    arch_key = current_compile_arch_key(device_ordinal)
+    return arch_key is not None and len(arch_key) >= 2 and is_sm8x_arch(arch_key[1])
+
+
 @lru_cache(maxsize=1)
 def _runtime_toolchain_key() -> tuple[object, ...]:
     from .runtime_patches import cutlass_runtime_patch_status
