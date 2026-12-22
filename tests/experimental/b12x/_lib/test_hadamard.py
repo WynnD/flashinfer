@@ -205,6 +205,10 @@ def test_resolve_exl3_hadamard_128_prefers_extension_and_falls_back(monkeypatch)
     monkeypatch.setitem(sys.modules, "exllamav3_ext", fake_ext)
     assert exec_mod._resolve_exl3_hadamard_128(None) is ext_fn
 
+    stub_ext = types.ModuleType("exllamav3_ext")
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", stub_ext)
+    assert exec_mod._resolve_exl3_hadamard_128(None) is had_mod.had_r_128
+
     monkeypatch.setitem(sys.modules, "exllamav3_ext", None)
     assert exec_mod._resolve_exl3_hadamard_128(None) is had_mod.had_r_128
 
@@ -332,3 +336,97 @@ def test_had_r_128_cuda_matches_reference(in_dtype, out_dtype):
     ref = ((x.float() * pre.float()).view(4, 4, 128) @ h).view(4, 512) * post.float()
     ref = ref.to(out_dtype)
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.parametrize("in_dtype", (torch.float16, torch.bfloat16))
+def test_had_r_128_expert_pre_cuda_matches_reference(in_dtype):
+    torch.manual_seed(0x4AD101)
+    device = torch.device("cuda", torch.cuda.current_device())
+    tokens, top_k, num_experts, width = 3, 2, 4, 256
+    x = torch.randn((tokens, width), dtype=in_dtype, device=device)
+    suh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    topk_ids = torch.tensor(
+        [[0, 2], [-1, 3], [1, -1]], dtype=torch.int32, device=device
+    )
+    out = torch.full(
+        (tokens * top_k, width), float("nan"), dtype=torch.float16, device=device
+    )
+
+    had_mod.had_r_128_expert_pre(x, out, suh, topk_ids)
+    torch.cuda.synchronize(device)
+
+    h = _hadamard_128_matrix(device)
+    ref = torch.zeros((tokens * top_k, width), dtype=torch.float16, device=device)
+    for t in range(tokens):
+        for k in range(top_k):
+            e = int(topk_ids[t, k].item())
+            if e >= 0:
+                row = ((x[t].float() * suh[e].float()).view(-1, 128) @ h).view(width)
+                ref[t * top_k + k] = row.to(torch.float16)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_had_r_128_expert_clamped_relu2_bridge_cuda_matches_reference():
+    torch.manual_seed(0x4AD102)
+    device = torch.device("cuda", torch.cuda.current_device())
+    flat_rows, num_experts, width = 6, 4, 256
+    clamp_scale = 8.0
+    inp = torch.randn((flat_rows, width), dtype=torch.float16, device=device) * 4.0
+    w1_svh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    w2_suh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    topk_ids = torch.tensor(
+        [[0, 2], [-1, 3], [1, -1]], dtype=torch.int32, device=device
+    )
+    out = torch.full(
+        (flat_rows, width), float("nan"), dtype=torch.float16, device=device
+    )
+
+    had_mod.had_r_128_expert_clamped_relu2_bridge(
+        inp, out, w1_svh, w2_suh, topk_ids, clamp_scale=clamp_scale
+    )
+    torch.cuda.synchronize(device)
+
+    h = _hadamard_128_matrix(device)
+    flat_ids = topk_ids.reshape(-1)
+    ref = torch.zeros((flat_rows, width), dtype=torch.float16, device=device)
+    for r in range(flat_rows):
+        e = int(flat_ids[r].item())
+        if e >= 0:
+            x = (inp[r].float().view(-1, 128) @ h).view(width) * w1_svh[e].float()
+            clamped = (clamp_scale * torch.tanh(x / clamp_scale)).to(torch.bfloat16)
+            act = torch.relu(clamped).square().float()
+            u = act * w2_suh[e].float()
+            ref[r] = (u.view(-1, 128) @ h).view(width).to(torch.float16)
+    torch.testing.assert_close(out, ref, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+@pytest.mark.parametrize("out_dtype", (torch.float16, torch.bfloat16))
+def test_had_r_128_expert_post_reduce_cuda_matches_reference(out_dtype):
+    torch.manual_seed(0x4AD103)
+    device = torch.device("cuda", torch.cuda.current_device())
+    tokens, top_k, num_experts, width = 3, 2, 4, 256
+    inp = torch.randn((tokens * top_k, width), dtype=torch.float16, device=device)
+    w2_svh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    topk_ids = torch.tensor(
+        [[0, 2], [-1, 3], [-1, -1]], dtype=torch.int32, device=device
+    )
+    topk_weights = torch.tensor(
+        [[0.7, 0.3], [0.4, 0.6], [0.5, 0.5]], dtype=torch.float32, device=device
+    )
+    out = torch.full((tokens, width), float("nan"), dtype=out_dtype, device=device)
+
+    had_mod.had_r_128_expert_post_reduce(inp, out, w2_svh, topk_ids, topk_weights)
+    torch.cuda.synchronize(device)
+
+    h = _hadamard_128_matrix(device)
+    ref = torch.zeros((tokens, width), dtype=torch.float32, device=device)
+    for t in range(tokens):
+        for k in range(top_k):
+            e = int(topk_ids[t, k].item())
+            if e >= 0:
+                rot = (inp[t * top_k + k].float().view(-1, 128) @ h).view(width)
+                ref[t] += rot * w2_svh[e].float() * float(topk_weights[t, k].item())
+    torch.testing.assert_close(out, ref.to(out_dtype), rtol=2e-2, atol=2e-2)

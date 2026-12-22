@@ -14,12 +14,15 @@ Computes ``y = (H128(x * suh) @ W_trellis) @ H128 * svh`` in a single kernel lau
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
 import torch
 
+from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
 from b12x._lib.hadamard import _wht128_warp
 from b12x._lib.intrinsics.atomics import (
@@ -66,6 +69,33 @@ _MAX_SPLIT_K = 12
 _SM8X_MAX_SHARED_BYTES = 49_152
 _SMALL_M_SUPPORTED_CCS = ((8, 0), (8, 6), (8, 9))
 _SMALL_M_COUNTERS_CONSTANT = "trellis_linear.small_m_counters"
+_TRELLIS_PAYLOAD_DTYPES = (torch.int16, torch.uint16, torch.int32, torch.uint32)
+
+
+@dataclass(frozen=True)
+class SmallMGemvCompileResult:
+    """Compiled fused small-M GEMV kernel paired with its launch-contract metadata."""
+
+    compiled: object
+    m_rows: int
+    size_k: int
+    size_n: int
+    bits: int | float
+    in_dtype_name: str
+    out_dtype_name: str
+    warps_k: int
+    split_k: int
+
+    @property
+    def required_partials_elements(self) -> int:
+        if self.split_k <= 1:
+            return 128
+        return (self.size_n // 128) * self.split_k * self.m_rows * 128
+
+    @property
+    def required_trellis_bytes(self) -> int:
+        half_bits = trellis_half_bits(self.bits)
+        return (self.size_k // 16) * (self.size_n // 16) * (4 * half_bits) * 4
 
 
 def is_small_m_gemv_eligible(query, device) -> bool:
@@ -706,7 +736,7 @@ def compile_small_m_gemv(
     p_suh = make_ptr(Float16, 16, cute.AddressSpace.gmem, assumed_align=8)
     p_svh = make_ptr(Float16, 16, cute.AddressSpace.gmem, assumed_align=8)
     with torch.cuda.device(device_ordinal):
-        return compile_cute(
+        compiled = compile_cute(
             entry,
             p_x,
             p_suh,
@@ -731,13 +761,33 @@ def compile_small_m_gemv(
                 ),
             ),
         )
+    result = SmallMGemvCompileResult(
+        compiled=compiled,
+        m_rows=int(m_rows),
+        size_k=int(size_k),
+        size_n=int(size_n),
+        bits=canonical_bits,
+        in_dtype_name=in_dtype_name,
+        out_dtype_name=out_dtype_name,
+        warps_k=warps_k,
+        split_k=split_k,
+    )
+    return attach_programs(result, compiled)
+
+
+def _dtype_from_name(name: str) -> torch.dtype:
+    if name == "float16":
+        return torch.float16
+    if name == "bfloat16":
+        return torch.bfloat16
+    raise TypeError(f"unsupported small_m_gemv dtype name {name!r}")
 
 
 def run_small_m_gemv(
     x: torch.Tensor,
     weight,
     *,
-    compiled,
+    compiled: SmallMGemvCompileResult,
     partials: torch.Tensor,
     counters: torch.Tensor,
     output: torch.Tensor | None = None,
@@ -745,6 +795,11 @@ def run_small_m_gemv(
     """Execute one prepared fused small-M EXL3 MUL1 GEMV."""
     from b12x.moe._shared.kernels.w4a16.kernel.execution import _trellis_dense_buffer
 
+    if not isinstance(compiled, SmallMGemvCompileResult):
+        raise TypeError(
+            "run_small_m_gemv requires compiled to be SmallMGemvCompileResult, "
+            f"got {type(compiled).__name__}"
+        )
     if not isinstance(x, torch.Tensor) or not x.is_cuda:
         raise ValueError("x must be a CUDA tensor")
     if x.ndim != 2 or not (1 <= int(x.shape[0]) <= _MAX_SMALL_M_ROWS):
@@ -753,6 +808,12 @@ def run_small_m_gemv(
         )
     if x.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError(f"x must be fp16 or bf16, got {x.dtype}")
+    expected_in_dtype = _dtype_from_name(compiled.in_dtype_name)
+    expected_out_dtype = _dtype_from_name(compiled.out_dtype_name)
+    if x.dtype != expected_in_dtype:
+        raise TypeError(
+            f"x dtype {x.dtype} does not match compiled small_m_gemv input dtype {expected_in_dtype}"
+        )
     if not x.is_contiguous() or int(x.data_ptr()) % 8 != 0:
         raise ValueError("x must be a contiguous, 8-byte-aligned CUDA tensor")
     m, size_k = (int(v) for v in x.shape)
@@ -761,21 +822,50 @@ def run_small_m_gemv(
         raise ValueError(
             f"x has K={size_k}, prepared dense weight expects {weight.in_features}"
         )
-    if weight.trellis.device != x.device:
+    if m != compiled.m_rows or size_k != compiled.size_k or size_n != compiled.size_n:
+        raise ValueError(
+            f"small_m_gemv launch shape (M={m}, K={size_k}, N={size_n}) does not match "
+            f"compiled specialization (M={compiled.m_rows}, K={compiled.size_k}, N={compiled.size_n})"
+        )
+    if (
+        not isinstance(weight.trellis, torch.Tensor)
+        or weight.trellis.device != x.device
+    ):
         raise ValueError("x and prepared dense weight must be on the same CUDA device")
+    if weight.trellis.dtype not in _TRELLIS_PAYLOAD_DTYPES:
+        raise TypeError(
+            f"prepared dense trellis payload must be int16/uint16/int32/uint32, got {weight.trellis.dtype}"
+        )
     if not weight.trellis.is_contiguous() or int(weight.trellis.data_ptr()) % 16 != 0:
         raise ValueError(
             "prepared dense trellis payload must be contiguous and 16-byte aligned"
         )
-    for name, scale in (("suh", weight.suh), ("svh", weight.svh)):
+    trellis_nbytes = int(weight.trellis.numel()) * int(weight.trellis.element_size())
+    if trellis_nbytes != compiled.required_trellis_bytes:
+        raise ValueError(
+            f"prepared dense trellis payload has {trellis_nbytes} bytes, "
+            f"expected {compiled.required_trellis_bytes} bytes for K={size_k}, N={size_n}, bits={compiled.bits}"
+        )
+    for name, scale, expected_len in (
+        ("suh", weight.suh, size_k),
+        ("svh", weight.svh, size_n),
+    ):
         if (
-            scale.device != x.device
+            not isinstance(scale, torch.Tensor)
+            or scale.device != x.device
             or not scale.is_contiguous()
             or int(scale.data_ptr()) % 8 != 0
         ):
             raise ValueError(
                 f"prepared dense {name} must be contiguous and 8-byte aligned on {x.device}"
             )
+        if scale.dtype != torch.float16:
+            raise TypeError(f"prepared dense {name} must be float16, got {scale.dtype}")
+        if tuple(scale.shape) != (expected_len,):
+            raise ValueError(
+                f"prepared dense {name} must have shape {(expected_len,)}, got {tuple(scale.shape)}"
+            )
+    required_partials = compiled.required_partials_elements
     if (
         not isinstance(partials, torch.Tensor)
         or not partials.is_cuda
@@ -783,10 +873,11 @@ def run_small_m_gemv(
         or partials.dtype != torch.float32
         or not partials.is_contiguous()
         or int(partials.data_ptr()) % 16 != 0
-        or partials.numel() < 128
+        or partials.numel() < required_partials
     ):
         raise ValueError(
-            f"partials must be a contiguous, 16-byte-aligned float32 tensor on {x.device}"
+            f"partials must be a contiguous, 16-byte-aligned float32 tensor with "
+            f">= {required_partials} elements on {x.device}"
         )
     n_blocks = size_n // 128
     if (
@@ -808,7 +899,7 @@ def run_small_m_gemv(
             "output",
             output,
             shape=(m, size_n),
-            dtype=x.dtype,
+            dtype=expected_out_dtype,
             device=x.device,
         )
         in_dt = BFloat16 if x.dtype == torch.bfloat16 else Float16
@@ -820,7 +911,7 @@ def run_small_m_gemv(
             Float16, weight.svh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
         )
         run_compiled(
-            compiled,
+            compiled.compiled,
             (
                 p_x,
                 p_suh,

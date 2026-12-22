@@ -23,6 +23,7 @@ clamped_relu2_bridge + W2 W4A16 + had_post_reduce) with TWO fused kernels:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import cuda.bindings.driver as cuda
@@ -31,9 +32,19 @@ import cutlass.cute as cute
 from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32
 import torch
 
+from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
-from b12x._lib.hadamard import _load4_f32, _validate_cuda_tensor, _wht128_warp
-from b12x.gemm.trellis_linear._small_m_gemv import _SM8X_MAX_SHARED_BYTES, _funnel256
+from b12x._lib.hadamard import (
+    _clamped_relu2_bf16,
+    _load4_f32,
+    _validate_cuda_tensor,
+    _wht128_warp,
+)
+from b12x.gemm.trellis_linear._small_m_gemv import (
+    _SM8X_MAX_SHARED_BYTES,
+    _TRELLIS_PAYLOAD_DTYPES,
+    _funnel256,
+)
 from b12x._lib.intrinsics.atomics import (
     atom_add_acq_rel_gpu_u32,
     ld_shared_f32,
@@ -76,6 +87,43 @@ _NUM_STAGES = 2
 _MOE_SMALL_M_COUNTERS_CONSTANT = "moe.exl3_small_m_counters"
 
 
+@dataclass(frozen=True)
+class MoESmallMW1CompileResult:
+    """Compiled small-M MoE W1+bridge kernel paired with its launch-contract metadata."""
+
+    compiled: object
+    size_k: int
+    size_n: int
+    top_k: int
+    bits: int | float
+    in_dtype_name: str
+    warps_k: int
+
+    @property
+    def expert_trellis_bytes(self) -> int:
+        half_bits = trellis_half_bits(self.bits)
+        return (self.size_k // 16) * (self.size_n // 16) * (4 * half_bits) * 4
+
+
+@dataclass(frozen=True)
+class MoESmallMW2CompileResult:
+    """Compiled small-M MoE W2+reduce kernel paired with its launch-contract metadata."""
+
+    compiled: object
+    size_k: int
+    size_n: int
+    top_k: int
+    bits: int | float
+    out_dtype_name: str
+    warps_k: int
+    split_k: int
+
+    @property
+    def expert_trellis_bytes(self) -> int:
+        half_bits = trellis_half_bits(self.bits)
+        return (self.size_k // 16) * (self.size_n // 16) * (4 * half_bits) * 4
+
+
 def get_moe_small_m_counters(
     device: torch.device,
     scratch: torch.Tensor | None = None,
@@ -84,8 +132,10 @@ def get_moe_small_m_counters(
     """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``.
 
     Counters are auto-reset by the last arriving CTA and keyed by ``(device, bucket)``
-    for sequential single-stream launches. Pass a dedicated zero-initialized ``counters``
-    tensor directly to :func:`run_moe_small_m` for concurrent multi-stream launches.
+    for sequential single-stream launches. ``scratch`` is accepted for positional
+    compatibility with existing callers and is not used as a cache key. Pass a
+    dedicated zero-initialized ``counters`` tensor directly to :func:`run_moe_small_m`
+    for concurrent multi-stream launches.
     """
     del scratch
     from b12x._lib.device_constants import get_device_constant
@@ -107,14 +157,29 @@ def choose_moe_small_m_schedule(
     top_k: int,
     sms: int,
 ) -> tuple[int, int, int]:
-    """Return ``(w1_warps_k, w2_warps_k, w2_split_k)`` tuned for GA102/Ada."""
-    del hidden_size, top_k, sms
-    k_tiles = intermediate_size // 16
+    """Return ``(w1_warps_k, w2_warps_k, w2_split_k)`` scaled to CTA occupancy and SMs."""
+    if int(tokens) <= 0 or int(top_k) <= 0:
+        raise ValueError(
+            f"tokens and top_k must be positive, got tokens={tokens}, top_k={top_k}"
+        )
+    if (
+        int(hidden_size) <= 0
+        or int(intermediate_size) <= 0
+        or int(hidden_size) % 128 != 0
+        or int(intermediate_size) % 128 != 0
+    ):
+        raise ValueError(
+            f"hidden_size and intermediate_size must be positive multiples of 128, "
+            f"got hidden_size={hidden_size}, intermediate_size={intermediate_size}"
+        )
+    k_tiles = int(intermediate_size) // 16
+    base_ctas = int(tokens) * int(top_k) * (int(hidden_size) // 128)
+    sm_count = max(1, int(sms))
     w1_warps_k = 4
     w2_warps_k = 4
-    if int(tokens) <= 4 and k_tiles % 4 == 0 and (k_tiles // 4) >= 16:
+    if base_ctas <= 7 * sm_count and k_tiles % 4 == 0 and (k_tiles // 4) >= 16:
         w2_split_k = 4
-    elif k_tiles % 2 == 0 and (k_tiles // 2) >= 16:
+    elif base_ctas <= 16 * sm_count and k_tiles % 2 == 0 and (k_tiles // 2) >= 16:
         w2_split_k = 2
     else:
         w2_split_k = 1
@@ -463,19 +528,15 @@ class EXL3MoESmallMW1BridgeKernel:
                 x1 = b1 * sv1
                 x2 = b2 * sv2
                 x3 = b3 * sv3
-                c_0 = clamp_scale * cute.math.tanh(x0 * inv_clamp_scale, fastmath=False)
-                c_1 = clamp_scale * cute.math.tanh(x1 * inv_clamp_scale, fastmath=False)
-                c_2 = clamp_scale * cute.math.tanh(x2 * inv_clamp_scale, fastmath=False)
-                c_3 = clamp_scale * cute.math.tanh(x3 * inv_clamp_scale, fastmath=False)
-                r0 = c_0 * c_0 if c_0 > Float32(0.0) else Float32(0.0)
-                r1 = c_1 * c_1 if c_1 > Float32(0.0) else Float32(0.0)
-                r2 = c_2 * c_2 if c_2 > Float32(0.0) else Float32(0.0)
-                r3 = c_3 * c_3 if c_3 > Float32(0.0) else Float32(0.0)
+                r0 = _clamped_relu2_bf16(x0, clamp_scale, inv_clamp_scale)
+                r1 = _clamped_relu2_bf16(x1, clamp_scale, inv_clamp_scale)
+                r2 = _clamped_relu2_bf16(x2, clamp_scale, inv_clamp_scale)
+                r3 = _clamped_relu2_bf16(x3, clamp_scale, inv_clamp_scale)
 
-                u0 = Float32(BFloat16(r0)) * su0
-                u1 = Float32(BFloat16(r1)) * su1
-                u2 = Float32(BFloat16(r2)) * su2
-                u3 = Float32(BFloat16(r3)) * su3
+                u0 = r0 * su0
+                u1 = r1 * su1
+                u2 = r2 * su2
+                u3 = r3 * su3
 
                 e0, e1, e2, e3 = _wht128_warp(u0, u1, u2, u3, lane)
                 st_global_v2_u32(
@@ -892,7 +953,7 @@ def compile_moe_small_m_w1_bridge(
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=cache_key)
     with torch.cuda.device(device_ordinal):
-        return compile_cute(
+        compiled = compile_cute(
             entry,
             Int64(16),
             Int64(16),
@@ -907,10 +968,20 @@ def compile_moe_small_m_w1_bridge(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "moe.exl3_small_m_w1_bridge",
-                3,
+                4,
                 (size_k, size_n, top_k, canonical_bits, in_dtype_name, warps_k),
             ),
         )
+    result = MoESmallMW1CompileResult(
+        compiled=compiled,
+        size_k=int(size_k),
+        size_n=int(size_n),
+        top_k=int(top_k),
+        bits=canonical_bits,
+        in_dtype_name=in_dtype_name,
+        warps_k=int(warps_k),
+    )
+    return attach_programs(result, compiled)
 
 
 @program_cache(scope="process")
@@ -948,7 +1019,7 @@ def compile_moe_small_m_w2_reduce(
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=cache_key)
     with torch.cuda.device(device_ordinal):
-        return compile_cute(
+        compiled = compile_cute(
             entry,
             Int64(16),
             Int64(16),
@@ -974,6 +1045,25 @@ def compile_moe_small_m_w2_reduce(
                 ),
             ),
         )
+    result = MoESmallMW2CompileResult(
+        compiled=compiled,
+        size_k=int(size_k),
+        size_n=int(size_n),
+        top_k=int(top_k),
+        bits=canonical_bits,
+        out_dtype_name=out_dtype_name,
+        warps_k=int(warps_k),
+        split_k=int(split_k),
+    )
+    return attach_programs(result, compiled)
+
+
+def _dtype_from_name(name: str) -> torch.dtype:
+    if name == "float16":
+        return torch.float16
+    if name == "bfloat16":
+        return torch.bfloat16
+    raise TypeError(f"unsupported exl3_small_m_moe dtype name {name!r}")
 
 
 def run_moe_small_m(
@@ -992,9 +1082,19 @@ def run_moe_small_m(
     counters: torch.Tensor,
     output: torch.Tensor,
     clamp_scale: float,
-    w1_compiled,
-    w2_compiled,
+    w1_compiled: MoESmallMW1CompileResult,
+    w2_compiled: MoESmallMW2CompileResult,
 ) -> torch.Tensor:
+    if not isinstance(w1_compiled, MoESmallMW1CompileResult):
+        raise TypeError(
+            "run_moe_small_m requires w1_compiled to be MoESmallMW1CompileResult, "
+            f"got {type(w1_compiled).__name__}"
+        )
+    if not isinstance(w2_compiled, MoESmallMW2CompileResult):
+        raise TypeError(
+            "run_moe_small_m requires w2_compiled to be MoESmallMW2CompileResult, "
+            f"got {type(w2_compiled).__name__}"
+        )
     _validate_cuda_tensor(hidden, name="run_moe_small_m hidden", align_bytes=8)
     dev = hidden.device
     for name, tensor, align in (
@@ -1022,6 +1122,31 @@ def run_moe_small_m(
         raise TypeError(
             f"run_moe_small_m output must be fp16 or bf16, got {output.dtype}"
         )
+    expected_in_dtype = _dtype_from_name(w1_compiled.in_dtype_name)
+    expected_out_dtype = _dtype_from_name(w2_compiled.out_dtype_name)
+    if hidden.dtype != expected_in_dtype:
+        raise TypeError(
+            f"run_moe_small_m hidden dtype {hidden.dtype} does not match compiled W1 dtype {expected_in_dtype}"
+        )
+    if output.dtype != expected_out_dtype:
+        raise TypeError(
+            f"run_moe_small_m output dtype {output.dtype} does not match compiled W2 dtype {expected_out_dtype}"
+        )
+    for name, scale in (
+        ("w1_suh", w1_suh),
+        ("w1_svh", w1_svh),
+        ("w2_suh", w2_suh),
+        ("w2_svh", w2_svh),
+    ):
+        if scale.dtype != torch.float16:
+            raise TypeError(
+                f"run_moe_small_m {name} must be float16, got {scale.dtype}"
+            )
+    for name, trellis in (("w1_trellis", w1_trellis), ("w2_trellis", w2_trellis)):
+        if trellis.dtype not in _TRELLIS_PAYLOAD_DTYPES:
+            raise TypeError(
+                f"run_moe_small_m {name} must be int16/uint16/int32/uint32, got {trellis.dtype}"
+            )
     if topk_ids.dtype != torch.int32:
         raise TypeError(f"run_moe_small_m topk_ids must be int32, got {topk_ids.dtype}")
     if topk_weights.dtype != torch.float32:
@@ -1044,26 +1169,89 @@ def run_moe_small_m(
             f"got hidden={tuple(hidden.shape)} output={tuple(output.shape)}"
         )
     num_tokens, hidden_size = (int(v) for v in hidden.shape)
-    if hidden_size % 128 != 0:
+    if hidden_size <= 0 or hidden_size % 128 != 0:
         raise ValueError(
-            f"run_moe_small_m requires hidden_size % 128 == 0, got {hidden_size}"
+            f"run_moe_small_m requires positive hidden_size % 128 == 0, got {hidden_size}"
         )
     if (
         topk_ids.ndim != 2
         or topk_ids.shape[0] != num_tokens
+        or int(topk_ids.shape[1]) <= 0
         or tuple(topk_weights.shape) != tuple(topk_ids.shape)
     ):
         raise ValueError(
             f"run_moe_small_m requires matching [T, top_k] topk_ids and topk_weights for T={num_tokens}"
         )
+    top_k = int(topk_ids.shape[1])
     num_flat = int(topk_ids.numel())
     if (
         w2_in.ndim != 2
         or int(w2_in.shape[0]) != num_flat
+        or int(w2_in.shape[1]) <= 0
         or int(w2_in.shape[1]) % 128 != 0
     ):
         raise ValueError(
-            f"run_moe_small_m w2_in must have shape [{num_flat}, I] with I % 128 == 0, got {tuple(w2_in.shape)}"
+            f"run_moe_small_m w2_in must have shape [{num_flat}, I] with positive I % 128 == 0, "
+            f"got {tuple(w2_in.shape)}"
+        )
+    inter_size = int(w2_in.shape[1])
+    if (
+        w1_compiled.size_k != hidden_size
+        or w1_compiled.size_n != inter_size
+        or w1_compiled.top_k != top_k
+    ):
+        raise ValueError(
+            f"run_moe_small_m W1 launch shape (K={hidden_size}, N={inter_size}, top_k={top_k}) "
+            f"does not match compiled specialization (K={w1_compiled.size_k}, N={w1_compiled.size_n}, "
+            f"top_k={w1_compiled.top_k})"
+        )
+    if (
+        w2_compiled.size_k != inter_size
+        or w2_compiled.size_n != hidden_size
+        or w2_compiled.top_k != top_k
+    ):
+        raise ValueError(
+            f"run_moe_small_m W2 launch shape (K={inter_size}, N={hidden_size}, top_k={top_k}) "
+            f"does not match compiled specialization (K={w2_compiled.size_k}, N={w2_compiled.size_n}, "
+            f"top_k={w2_compiled.top_k})"
+        )
+    if w1_suh.ndim != 2 or int(w1_suh.shape[0]) <= 0:
+        raise ValueError(
+            f"run_moe_small_m w1_suh must have shape [E, {hidden_size}] with E > 0, got {tuple(w1_suh.shape)}"
+        )
+    num_experts = int(w1_suh.shape[0])
+    for name, scale, expected_shape in (
+        ("w1_suh", w1_suh, (num_experts, hidden_size)),
+        ("w1_svh", w1_svh, (num_experts, inter_size)),
+        ("w2_suh", w2_suh, (num_experts, inter_size)),
+        ("w2_svh", w2_svh, (num_experts, hidden_size)),
+    ):
+        if tuple(scale.shape) != expected_shape:
+            raise ValueError(
+                f"run_moe_small_m {name} must have shape {expected_shape}, got {tuple(scale.shape)}"
+            )
+    for name, trellis, expert_bytes in (
+        ("w1_trellis", w1_trellis, w1_compiled.expert_trellis_bytes),
+        ("w2_trellis", w2_trellis, w2_compiled.expert_trellis_bytes),
+    ):
+        if trellis.ndim < 1 or int(trellis.shape[0]) != num_experts:
+            raise ValueError(
+                f"run_moe_small_m {name} must have leading expert dim E={num_experts}, "
+                f"got {tuple(trellis.shape)}"
+            )
+        expected_bytes = num_experts * expert_bytes
+        actual_bytes = int(trellis.numel()) * int(trellis.element_size())
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"run_moe_small_m {name} has {actual_bytes} bytes, expected {expected_bytes} bytes "
+                f"for E={num_experts}"
+            )
+    required_partials = num_flat * w2_compiled.split_k * hidden_size
+    if partials.numel() < required_partials:
+        raise ValueError(
+            f"run_moe_small_m partials needs >= {required_partials} elements "
+            f"(num_flat={num_flat}, split_k={w2_compiled.split_k}, H={hidden_size}), "
+            f"got {partials.numel()}"
         )
     min_counters = num_tokens * (hidden_size // 128)
     if counters.numel() < min_counters:
@@ -1080,7 +1268,7 @@ def run_moe_small_m(
     with torch.cuda.device(dev):
         stream = current_cuda_stream()
         run_compiled(
-            w1_compiled,
+            w1_compiled.compiled,
             (
                 Int64(hidden.data_ptr()),
                 Int64(w1_suh.data_ptr()),
@@ -1098,7 +1286,7 @@ def run_moe_small_m(
             ),
         )
         run_compiled(
-            w2_compiled,
+            w2_compiled.compiled,
             (
                 Int64(w2_in.data_ptr()),
                 Int64(w2_trellis.data_ptr()),

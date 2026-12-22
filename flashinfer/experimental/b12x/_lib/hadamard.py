@@ -13,6 +13,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
 
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
+from b12x._lib.intrinsics.conversion import round_satfinite_bf16_f32
 from b12x._lib.intrinsics.memory import ld_global_nc_v2_u32, st_global_v2_u32
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2, pack_f32x2_to_half2
 from b12x._lib.program_cache import program_cache
@@ -163,6 +164,25 @@ def _wht128_warp(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32
     b0, b1, b2, b3 = _wht128_body(v0, v1, v2, v3, lane)
     inv = Float32(_INV_SQRT_128)
     return b0 * inv, b1 * inv, b2 * inv, b3 * inv
+
+
+@cute.jit
+def _clamped_relu2_bf16(
+    x: Float32, clamp_scale: Float32, inv_clamp_scale: Float32
+) -> Float32:
+    """Tanh-clamped squared ReLU matching b12x's BF16 clamped_relu2 contract.
+
+    Computes ``round_bf16(fmax(round_bf16(scale * tanh(x / scale)), 0.0) ** 2)``
+    matching ``torch.relu((scale * torch.tanh(x / scale)).to(bf16)).square()``
+    and the existing ``b12x`` MoE ``clamped_relu2`` kernels.
+    """
+    out = Float32(0.0)
+    if x > Float32(0.0):
+        clamped = round_satfinite_bf16_f32(
+            clamp_scale * cute.math.tanh(x * inv_clamp_scale, fastmath=False)
+        )
+        out = round_satfinite_bf16_f32(clamped * clamped)
+    return out
 
 
 class Hadamard128Kernel:
@@ -525,19 +545,15 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
                 s_bytes = Int64(expert) * width_bytes + col_bytes
                 sv0, sv1, sv2, sv3 = _load4_f32(w1_svh + s_bytes, False)
                 x0, x1, x2, x3 = b0 * f * sv0, b1 * f * sv1, b2 * f * sv2, b3 * f * sv3
-                c0 = clamp_scale * cute.math.tanh(x0 * inv_clamp_scale, fastmath=False)
-                c1 = clamp_scale * cute.math.tanh(x1 * inv_clamp_scale, fastmath=False)
-                c2 = clamp_scale * cute.math.tanh(x2 * inv_clamp_scale, fastmath=False)
-                c3 = clamp_scale * cute.math.tanh(x3 * inv_clamp_scale, fastmath=False)
-                r0 = c0 * c0 if c0 > Float32(0.0) else Float32(0.0)
-                r1 = c1 * c1 if c1 > Float32(0.0) else Float32(0.0)
-                r2 = c2 * c2 if c2 > Float32(0.0) else Float32(0.0)
-                r3 = c3 * c3 if c3 > Float32(0.0) else Float32(0.0)
+                r0 = _clamped_relu2_bf16(x0, clamp_scale, inv_clamp_scale)
+                r1 = _clamped_relu2_bf16(x1, clamp_scale, inv_clamp_scale)
+                r2 = _clamped_relu2_bf16(x2, clamp_scale, inv_clamp_scale)
+                r3 = _clamped_relu2_bf16(x3, clamp_scale, inv_clamp_scale)
                 su0, su1, su2, su3 = _load4_f32(w2_suh + s_bytes, False)
-                u0 = Float32(BFloat16(r0)) * su0
-                u1 = Float32(BFloat16(r1)) * su1
-                u2 = Float32(BFloat16(r2)) * su2
-                u3 = Float32(BFloat16(r3)) * su3
+                u0 = r0 * su0
+                u1 = r1 * su1
+                u2 = r2 * su2
+                u3 = r3 * su3
                 e0, e1, e2, e3 = _wht128_body(u0, u1, u2, u3, lane)
                 _store4_f32(out + base_bytes, e0 * f, e1 * f, e2 * f, e3 * f, False)
 
@@ -666,7 +682,7 @@ def _compile_expert_bridge(device_index: int):
             Float32(1.0 / 16.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "lib.hadamard_128_expert_bridge", 2, ()
+                "lib.hadamard_128_expert_bridge", 3, ()
             ),
         )
 

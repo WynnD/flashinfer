@@ -566,7 +566,11 @@ def test_small_m_gemv_eligible_defaults_and_smem_contract(device, bits, rows, dt
     for effort in ("off", "default", "audit"):
         active = replace(q, autotune_effort=effort)
         choices = {cfg for _, cfg in TUNING.choices(active, device)}
-        assert choices == {default}
+        if effort == "off":
+            assert choices == {default}
+        else:
+            assert default in choices
+            assert any(cfg.backend == "cutedsl" for cfg in choices)
 
     warps_k, split_k = select_small_m_config(
         m_rows=rows,
@@ -718,6 +722,11 @@ def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch)
     jobs_ext = plan(q_ext, weight=weight)._compile_jobs(cutedsl_cfg, device_sm120)
     assert jobs_ext[0].args[-1] is False
 
+    # Stub/namespace exllamav3_ext lacking had_r_128 falls back to builtin had_r_128.
+    stub_ext = types.ModuleType("exllamav3_ext")
+    monkeypatch.setitem(sys.modules, "exllamav3_ext", stub_ext)
+    assert _uses_builtin_hadamard(None)
+
     # When exllamav3_ext is absent, cutedsl compiles builtin had_pre/had_post, while small_m_gemv does not.
     monkeypatch.setitem(sys.modules, "exllamav3_ext", None)
     assert _uses_builtin_hadamard(None)
@@ -729,6 +738,7 @@ def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch)
     # __b12x_dependencies__ exposes hadamard programs alongside launch.kernel when present.
     gemm_prog = object()
     had_pre_prog = object()
+    had_pre_f16_prog = object()
     had_post_prog = object()
     state = _TrellisExecutionState(
         query=q_ext,
@@ -739,9 +749,80 @@ def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch)
         hadamard_128=had_r_128,
         grid_cap=1,
         c_tmp_owner=None,
-        hadamard_programs=(had_pre_prog, had_post_prog),
+        hadamard_programs=(had_pre_prog, had_pre_f16_prog, had_post_prog),
     )
-    assert state.__b12x_dependencies__ == (gemm_prog, had_pre_prog, had_post_prog)
+    assert state.__b12x_dependencies__ == (
+        gemm_prog,
+        had_pre_prog,
+        had_pre_f16_prog,
+        had_post_prog,
+    )
+
+
+def test_compile_trellis_prefetches_had_pre_f16_fallback_for_bf16(monkeypatch):
+    from contextlib import contextmanager
+    import torch
+
+    from b12x._lib import hadamard as had_mod
+    from b12x.gemm.trellis_linear._preparation import _compile_trellis
+    from b12x.moe._shared.kernels.w4a16.kernel import gemm_launch
+
+    @contextmanager
+    def fake_cuda_device(_ordinal):
+        yield
+
+    had_calls = []
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(gemm_launch, "compile_w4a16_gemm", lambda **kw: "gemm_prog")
+    monkeypatch.setattr(
+        had_mod,
+        "_compile_hadamard_128",
+        lambda *args: (had_calls.append(args), ("had", args))[1],
+    )
+    _compile_trellis.cache_clear()
+    try:
+        cfg_payload = TUNING.encode_config(
+            TrellisConfig(backend="cutedsl", block_rows=64, tile_k=64, tile_n=256)
+        )
+        # BF16 with input_f16_provided=False must prefetch both BF16->FP16 and FP16->FP16
+        # had_pre specializations so misaligned BF16 runtime inputs never miss under freeze.
+        q_bf16 = query(
+            max_rows=4,
+            codebook="mul1",
+            bits=4,
+            input_dtype="bfloat16",
+            compute_dtype="float16",
+            output_dtype="bfloat16",
+            input_f16_provided=False,
+        )
+        progs_bf16 = _compile_trellis(
+            TUNING.encode_query(q_bf16), cfg_payload, 0, 82, True
+        )
+        assert set(progs_bf16.keys()) == {
+            "gemm",
+            "had_pre",
+            "had_pre_f16_fallback",
+            "had_post",
+        }
+        assert had_calls == [
+            ("bfloat16", "float16", "float16", True, False, 0),
+            ("float16", "float16", "float16", True, False, 0),
+            ("float16", "bfloat16", "float16", False, True, 0),
+        ]
+
+        # When input_f16_provided=True, had_pre is already float16 so no duplicate fallback is needed.
+        had_calls.clear()
+        q_bf16_staged = replace(q_bf16, input_f16_provided=True)
+        progs_staged = _compile_trellis(
+            TUNING.encode_query(q_bf16_staged), cfg_payload, 0, 82, True
+        )
+        assert set(progs_staged.keys()) == {"gemm", "had_pre", "had_post"}
+        assert had_calls == [
+            ("float16", "float16", "float16", True, False, 0),
+            ("float16", "bfloat16", "float16", False, True, 0),
+        ]
+    finally:
+        _compile_trellis.cache_clear()
 
 
 def test_small_m_counters_device_constant_contract_and_persistent_memory():
@@ -853,7 +934,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         torch.zeros((8, 8, 64), dtype=torch.int16), ptr=0x4000, dev=dev
     )
     partials = _FakeCudaTensor(
-        torch.zeros((256,), dtype=torch.float32), ptr=0x5000, dev=dev
+        torch.zeros((1024,), dtype=torch.float32), ptr=0x5000, dev=dev
     )
     counters = _FakeCudaTensor(
         torch.zeros((4096,), dtype=torch.uint32), ptr=0x6000, dev=dev
@@ -864,13 +945,36 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
     weight = SimpleNamespace(
         in_features=128, out_features=128, trellis=trellis, suh=suh, svh=svh
     )
+    marker = object()
+    compiled_sk4 = mod.SmallMGemvCompileResult(
+        compiled=marker,
+        m_rows=2,
+        size_k=128,
+        size_n=128,
+        bits=4,
+        in_dtype_name="bfloat16",
+        out_dtype_name="bfloat16",
+        warps_k=4,
+        split_k=4,
+    )
+
+    # Raw unannotated compiled object rejected.
+    with pytest.raises(TypeError, match="SmallMGemvCompileResult"):
+        mod.run_small_m_gemv(
+            x,
+            weight,
+            compiled=object(),
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
 
     # Non-CUDA x rejected.
     with pytest.raises(ValueError, match="CUDA tensor"):
         mod.run_small_m_gemv(
             torch.zeros((2, 128), dtype=torch.bfloat16),
             weight,
-            compiled=object(),
+            compiled=compiled_sk4,
             partials=partials,
             counters=counters,
             output=out,
@@ -884,7 +988,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         mod.run_small_m_gemv(
             non_contig,
             weight,
-            compiled=object(),
+            compiled=compiled_sk4,
             partials=partials,
             counters=counters,
             output=out,
@@ -898,7 +1002,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         mod.run_small_m_gemv(
             misaligned_x,
             weight,
-            compiled=object(),
+            compiled=compiled_sk4,
             partials=partials,
             counters=counters,
             output=out,
@@ -918,8 +1022,82 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         mod.run_small_m_gemv(
             x,
             bad_suh_weight,
-            compiled=object(),
+            compiled=compiled_sk4,
             partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Non-FP16 suh/svh rejected instead of silent BF16-as-FP16 bit reinterpretation.
+    bf16_suh_weight = SimpleNamespace(
+        in_features=128,
+        out_features=128,
+        trellis=trellis,
+        suh=_FakeCudaTensor(
+            torch.ones((128,), dtype=torch.bfloat16), ptr=0x2000, dev=dev
+        ),
+        svh=svh,
+    )
+    with pytest.raises(TypeError, match="suh must be float16"):
+        mod.run_small_m_gemv(
+            x,
+            bf16_suh_weight,
+            compiled=compiled_sk4,
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Short svh rejected.
+    short_svh_weight = SimpleNamespace(
+        in_features=128,
+        out_features=128,
+        trellis=trellis,
+        suh=suh,
+        svh=_FakeCudaTensor(
+            torch.ones((64,), dtype=torch.float16), ptr=0x3000, dev=dev
+        ),
+    )
+    with pytest.raises(ValueError, match="svh must have shape"):
+        mod.run_small_m_gemv(
+            x,
+            short_svh_weight,
+            compiled=compiled_sk4,
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Short trellis payload rejected.
+    short_trellis_weight = SimpleNamespace(
+        in_features=128,
+        out_features=128,
+        trellis=_FakeCudaTensor(
+            torch.zeros((4, 8, 64), dtype=torch.int16), ptr=0x4000, dev=dev
+        ),
+        suh=suh,
+        svh=svh,
+    )
+    with pytest.raises(ValueError, match="trellis payload has"):
+        mod.run_small_m_gemv(
+            x,
+            short_trellis_weight,
+            compiled=compiled_sk4,
+            partials=partials,
+            counters=counters,
+            output=out,
+        )
+
+    # Undersized partials for split_k=4 rejected (needs 1*4*2*128 = 1024 elements, not 128).
+    short_partials = _FakeCudaTensor(
+        torch.zeros((256,), dtype=torch.float32), ptr=0x5000, dev=dev
+    )
+    with pytest.raises(ValueError, match=">= 1024 elements"):
+        mod.run_small_m_gemv(
+            x,
+            weight,
+            compiled=compiled_sk4,
+            partials=short_partials,
             counters=counters,
             output=out,
         )
@@ -938,7 +1116,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         mod.run_small_m_gemv(
             x,
             weight,
-            compiled=object(),
+            compiled=compiled_sk4,
             partials=partials,
             counters=counters,
             output=None,
@@ -953,7 +1131,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         mod.run_small_m_gemv(
             x,
             weight,
-            compiled=object(),
+            compiled=compiled_sk4,
             partials=partials,
             counters=counters,
             output=bad_out,
@@ -966,11 +1144,10 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
         mod, "run_compiled", lambda compiled, args: launched.append((compiled, args))
     )
     monkeypatch.setattr(exec_mod, "_trellis_dense_buffer", lambda *a, **kw: out)
-    marker = object()
     res = mod.run_small_m_gemv(
         x,
         weight,
-        compiled=marker,
+        compiled=compiled_sk4,
         partials=partials,
         counters=counters,
         output=out,

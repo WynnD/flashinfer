@@ -82,10 +82,10 @@ def _uses_builtin_hadamard(hadamard_128) -> bool:
     """Return True when the cutedsl path will invoke ``b12x._lib.hadamard.had_r_128``."""
     if hadamard_128 is None:
         try:
-            import exllamav3_ext  # noqa: F401
+            import exllamav3_ext
         except ImportError:
             return True
-        return False
+        return not callable(getattr(exllamav3_ext, "had_r_128", None))
     resolved = (
         hadamard_128
         if callable(hadamard_128)
@@ -168,6 +168,12 @@ def _compile_trellis(
             programs["had_pre"] = _compile_hadamard_128(
                 had_pre_in, "float16", "float16", True, False, ordinal
             )
+            if had_pre_in == "bfloat16":
+                # Misaligned BF16 inputs stage into float16 input_f16 at runtime;
+                # prefetch the float16 specialization so frozen/hot execution never misses.
+                programs["had_pre_f16_fallback"] = _compile_hadamard_128(
+                    "float16", "float16", "float16", True, False, ordinal
+                )
             programs["had_post"] = _compile_hadamard_128(
                 "float16", had_post_out, "float16", False, True, ordinal
             )
@@ -523,7 +529,9 @@ def plan(
             else _trellis256_execution_lut(resolved_device, query.codebook)
         )
         hadamard_programs = tuple(
-            programs[k] for k in ("had_pre", "had_post") if k in programs
+            programs[k]
+            for k in ("had_pre", "had_pre_f16_fallback", "had_post")
+            if k in programs
         )
         return _TrellisExecutionState(
             query=query,

@@ -437,23 +437,17 @@ def launch_options(query, config):
 def _tuning_parameters(query, device):
     from ._small_m_gemv import is_small_m_gemv_eligible
 
-    if is_small_m_gemv_eligible(query, device):
-        return ParameterSpace.create(
-            TUNING.knobs,
-            values={
-                "backend": ("small_m_gemv",),
-                "block_rows": (8,),
-                "tile_k": (128,),
-                "tile_n": (128,),
-            },
-            autotune_effort=query.autotune_effort,
-        )
+    backends = (
+        ("small_m_gemv", "cutedsl")
+        if is_small_m_gemv_eligible(query, device)
+        else ("cutedsl",)
+    )
     # These axes are the native override domain; validate_config checks the
     # interdependent CTA-thread, register, shared-memory and packed-layout constraints.
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "backend": ("cutedsl",),
+            "backend": backends,
             "tile_n": (256,) if query.weight_layout.endswith("_n") else (64, 128, 256),
         },
         autotune_effort=query.autotune_effort,
