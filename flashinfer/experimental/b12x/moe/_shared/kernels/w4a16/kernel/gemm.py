@@ -147,8 +147,13 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _reduction_shared_bytes,
     _resident_cta_shared_bytes,
     _scale_group_size,
+    _sw_dequant_native_fp4_word_fp16,
+    _sw_fp8x4_e4m3_to_bfloat2x2,
+    _sw_fp8x4_e4m3_to_bfloat2x2_lifted_119,
+    _sw_fp8x4_e4m3_to_half2x2,
     _w4a16_pipeline_stages,
     _w4a16_small_m_splitk_enabled,
+    _w4a16_target_capability,
 )
 
 
@@ -514,11 +519,20 @@ class W4A16GemmKernel:
         self.pdl_consumer = bool(pdl_consumer)
         # Read the row-major A4 planes instead of the A16 paired-row planes.
         self.nrv2_rows = self.nrv2 and scale_format == _NRV2_ROWS_SCALE_FORMAT
-        # Match Ganesh's NRV2 consumer; older toolchains retain byte expansion.
-        self.nrv2_native_bf16_cvt = (self.nrv1 or self.nrv2) and (
-            cutlass.CUDA_VERSION.major,
-            cutlass.CUDA_VERSION.minor,
-        ) >= (13, 2)
+        target_cap = _w4a16_target_capability()
+        self.target_has_sm120_fp4_cvt = target_cap[0] >= 12
+        self.target_has_fp8_f16_cvt = target_cap >= (8, 9)
+        # Match Ganesh's NRV2 consumer; older toolchains or pre-SM120 targets
+        # retain pure bitwise/prmt byte expansion.
+        self.nrv2_native_bf16_cvt = (
+            (self.nrv1 or self.nrv2)
+            and self.target_has_sm120_fp4_cvt
+            and (
+                cutlass.CUDA_VERSION.major,
+                cutlass.CUDA_VERSION.minor,
+            )
+            >= (13, 2)
+        )
         self.weight_layout_block = weight_layout in _COMPACT_BLOCK_LAYOUTS
         self.iq2_xxs = weight_layout == "iq2_xxs"
         self.q8 = weight_layout == "q8_0"
@@ -908,6 +922,8 @@ class W4A16GemmKernel:
             self.csf_block_inline,
             self.num_experts if self.csf_block_inline else None,
             self.native_nvfp4_scales,
+            self.target_has_sm120_fp4_cvt,
+            self.target_has_fp8_f16_cvt,
             self.nrv2_native_bf16_cvt,
             self.nrv1_a16_perm,
             self.w13_layout,
@@ -989,13 +1005,17 @@ class W4A16GemmKernel:
     def _dequant_scale_x4_to_elem2x2(self, packed: Uint32):
         if cutlass.const_expr(self.native_nvfp4_scales):
             if cutlass.const_expr(self.is_fp16):
-                return fp8x4_e4m3_to_half2x2(packed)
-            s0, s1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(packed)
-            # The bitwise FP4 decoder produces values scaled by 2**-126.
-            # All finite E4M3 scales remain representable after a 2**119 lift;
-            # the remaining factor of 128 is applied with the weight global.
-            lift = Uint32(0x7B007B00)
-            return bfloat2_mul(s0, lift), bfloat2_mul(s1, lift)
+                if cutlass.const_expr(self.target_has_fp8_f16_cvt):
+                    return fp8x4_e4m3_to_half2x2(packed)
+                return _sw_fp8x4_e4m3_to_half2x2(packed)
+            if cutlass.const_expr(self.target_has_sm120_fp4_cvt):
+                s0, s1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(packed)
+                # The bitwise FP4 decoder produces values scaled by 2**-126.
+                # All finite E4M3 scales remain representable after a 2**119 lift;
+                # the remaining factor of 128 is applied with the weight global.
+                lift = Uint32(0x7B007B00)
+                return bfloat2_mul(s0, lift), bfloat2_mul(s1, lift)
+            return _sw_fp8x4_e4m3_to_bfloat2x2_lifted_119(packed)
         if cutlass.const_expr(self.scale_format_e8m0_k32):
             if cutlass.const_expr(self.is_fp16):
                 return packed_dequant_e8m0x4_to_half2x2(packed)
@@ -5071,7 +5091,10 @@ class W4A16GemmKernel:
     @cute.jit
     def _scaled_dequant_b_fragment(self, frag: cute.Tensor, q: Uint32, s: Uint32):
         if cutlass.const_expr(self.native_nvfp4_scales and self.is_fp16):
-            b0_0, b0_1, b1_0, b1_1 = _dequant_native_fp4_word(q, self.is_fp16)
+            if cutlass.const_expr(self.target_has_sm120_fp4_cvt):
+                b0_0, b0_1, b1_0, b1_1 = _dequant_native_fp4_word(q, self.is_fp16)
+            else:
+                b0_0, b0_1, b1_0, b1_1 = _sw_dequant_native_fp4_word_fp16(q)
         else:
             bq1 = q
             bq0 = bq1 << Uint32(8)
@@ -5217,8 +5240,12 @@ class W4A16GemmKernel:
                     f"element_dtype={self.element_dtype!r} is unsupported"
                 )
             e_lo, e_hi = packed_decode_npk_to_e4m3x8(win_a, win_b, int(bits))
-            o0, o1 = fp8x4_e4m3_to_half2x2(e_lo)
-            o2, o3 = fp8x4_e4m3_to_half2x2(e_hi)
+            if cutlass.const_expr(self.target_has_fp8_f16_cvt):
+                o0, o1 = fp8x4_e4m3_to_half2x2(e_lo)
+                o2, o3 = fp8x4_e4m3_to_half2x2(e_hi)
+            else:
+                o0, o1 = _sw_fp8x4_e4m3_to_half2x2(e_lo)
+                o2, o3 = _sw_fp8x4_e4m3_to_half2x2(e_hi)
         elif cutlass.const_expr(self.trellis_codebook == LUT_FP16):
             if cutlass.const_expr(self.is_fp16):
                 o0, o1, o2, o3 = packed_decode_lut_fp16_to_half2x4(
@@ -5246,11 +5273,18 @@ class W4A16GemmKernel:
                     value_table_in_shared=self.lut_e4m3_smem,
                 )
             if cutlass.const_expr(self.is_fp16):
-                o0, o1 = fp8x4_e4m3_to_half2x2(e_lo)
-                o2, o3 = fp8x4_e4m3_to_half2x2(e_hi)
-            else:
+                if cutlass.const_expr(self.target_has_fp8_f16_cvt):
+                    o0, o1 = fp8x4_e4m3_to_half2x2(e_lo)
+                    o2, o3 = fp8x4_e4m3_to_half2x2(e_hi)
+                else:
+                    o0, o1 = _sw_fp8x4_e4m3_to_half2x2(e_lo)
+                    o2, o3 = _sw_fp8x4_e4m3_to_half2x2(e_hi)
+            elif cutlass.const_expr(self.target_has_sm120_fp4_cvt):
                 o0, o1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(e_lo)
                 o2, o3 = fp8x4_e4m3_to_bfloat2x2_native_sm120(e_hi)
+            else:
+                o0, o1 = _sw_fp8x4_e4m3_to_bfloat2x2(e_lo)
+                o2, o3 = _sw_fp8x4_e4m3_to_bfloat2x2(e_hi)
         frag[0, 0] = o0
         frag[0, 1] = o1
         frag[1, 0] = o2
