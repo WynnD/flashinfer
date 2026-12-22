@@ -224,6 +224,7 @@ def test_non_sm8x_defaults_unchanged(target, dq, dv, causal):
     [
         pytest.param((8, 0), 108, True, id="sm80"),
         pytest.param((8, 6), 82, True, id="sm86"),
+        pytest.param((8, 7), 16, False, id="sm87"),
         pytest.param((8, 9), 128, True, id="sm89"),
         pytest.param((12, 0), 188, False, id="sm120"),
         pytest.param((12, 1), 48, False, id="sm121"),
@@ -234,8 +235,9 @@ def test_is_sm8x_target_respects_offline_compile_target_without_cuda(
 ):
     cutlass = pytest.importorskip("cutlass")
     torch = pytest.importorskip("torch")
-    from b12x._lib import compiler
+    from b12x._lib import compiler, gating
     from b12x.attention._shared.contiguous import forward
+    from b12x.attention.varlen import _tuning
 
     monkeypatch.setattr(compiler, "_DEVICE_ARCH_KEYS", {})
     monkeypatch.setattr(compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
@@ -244,6 +246,11 @@ def test_is_sm8x_target_respects_offline_compile_target_without_cuda(
 
     compiler._configure_offline_compile_target(0, cap, sm_count)
 
+    assert gating.is_sm8x_arch(cap) is want_sm8x
+    assert (
+        _tuning._is_sm8x_device(DeviceIdentity("nvidia", cap, sm_count, "test"))
+        is want_sm8x
+    )
     assert compiler.current_compile_arch_key() == ("cuda", cap, sm_count)
     assert compiler.is_sm8x_compile_target() is want_sm8x
     assert forward._is_sm8x_target() is want_sm8x
@@ -255,7 +262,6 @@ def test_is_sm8x_target_respects_offline_compile_target_without_cuda(
     )
     assert kernel._use_sm8x_cpasync is want_sm8x
     assert kernel.pack_gqa is (not want_sm8x)
-    assert kernel.use_tma_KV is (not want_sm8x)
 
 
 @pytest.mark.cpu_only
@@ -329,6 +335,23 @@ def test_sm8x_make_tiled_copy_supported_dims_and_non_pow2_tiles(
     assert tile_rows % t_rows == 0
 
 
+def _disable_live_green_ctx_probe(monkeypatch) -> None:
+    import sys
+
+    for name in (
+        "b12x._lib.utils.device",
+        "flashinfer.experimental.b12x._lib.utils.device",
+    ):
+        dev_mod = sys.modules.get(name)
+        if dev_mod is not None:
+            monkeypatch.setattr(
+                dev_mod, "_active_green_ctx_sm_count", lambda *_a, **_kw: None
+            )
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        monkeypatch.setattr(torch_mod.cuda, "is_initialized", lambda: False)
+
+
 @pytest.mark.cpu_only
 def test_compile_attention_program_cache_isolates_arch_and_device(monkeypatch):
     from contextlib import contextmanager
@@ -339,6 +362,7 @@ def test_compile_attention_program_cache_isolates_arch_and_device(monkeypatch):
     from b12x._lib import compiler
     from b12x.attention._shared.contiguous import api as contig_api
 
+    _disable_live_green_ctx_probe(monkeypatch)
     contig_api.clear_attention_caches()
     calls: list[tuple[str, bool, tuple[object, ...] | None]] = []
 

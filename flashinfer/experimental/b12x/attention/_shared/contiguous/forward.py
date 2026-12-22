@@ -220,6 +220,10 @@ class ContiguousAttentionForwardKernel:
             raise ValueError(
                 f"SM8x cp.async attention requires num_stages=1, got {self.num_stages}"
             )
+        # SM8x omits the dedicated TMA producer warp and launches
+        # ``num_compute_warps * 32`` threads (128 for the default 4 compute warps),
+        # while ``can_implement`` continues to validate the shared 160-thread TMA
+        # caller contract ``(num_compute_warps + 1) * 32``.
         self.is_block_sparse = is_block_sparse
         self.per_segment_tiles = per_segment_tiles
         if math_phase not in ("flash", "statistics", "normalized"):
@@ -243,7 +247,6 @@ class ContiguousAttentionForwardKernel:
         assert self.num_compute_warps >= 1
         self.num_threads_per_warp = 32
         self.producer_warp_idx = self.num_compute_warps
-        self.use_tma_KV = not self._use_sm8x_cpasync
 
     def _check_type(
         self,

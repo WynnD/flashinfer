@@ -310,7 +310,8 @@ def _tuning_parameters(
             autotune_effort=query.autotune_effort,
         )
     # ContiguousAttentionForwardKernel.can_implement and __call__ bound shared
-    # memory to SM120 capacity; keep parameter-space bounds aligned with it.
+    # memory to the 99 KiB SM120/SM86/SM89 per-CTA opt-in capacity (conservative
+    # for SM80); keep parameter-space bounds aligned with it.
     capacity = utils.get_smem_capacity_in_bytes("sm_120")
     q_width = (query.q_head_dim + 15) // 16 * 16
     v_width = (query.v_head_dim + 15) // 16 * 16

@@ -29,14 +29,17 @@ _SM8X_SUPPORTED_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
 
 
 def is_sm8x_arch(capability: tuple[int, int] | None) -> bool:
-    """True when ``capability`` is an SM8x (Ampere/Ada) compute capability."""
-    return isinstance(capability, tuple) and len(capability) >= 2 and capability[0] == 8
+    """True when ``capability`` is a supported SM8x (SM80/SM86/SM89) compute capability."""
+    return (
+        isinstance(capability, tuple)
+        and len(capability) == 2
+        and capability in _SM8X_SUPPORTED_CAPABILITIES
+    )
 
 
 def is_sm8x(device=None) -> bool:
     """True when the target device is Ampere/Ada (SM80/SM86/SM89)."""
-    cap = get_compute_capability(device)
-    return cap is not None and cap in _SM8X_SUPPORTED_CAPABILITIES
+    return is_sm8x_arch(get_compute_capability(device))
 
 
 def is_b12x(device=None) -> bool:

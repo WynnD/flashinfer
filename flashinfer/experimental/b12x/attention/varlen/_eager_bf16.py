@@ -71,7 +71,7 @@ class _Launch:
             False,
         ):
             raise ValueError(
-                "eager_bf16 head geometry or tile does not fit the SM120 attention kernel"
+                "eager_bf16 head geometry or tile does not fit the contiguous attention kernel"
             )
         self.kernel = ContiguousAttentionForwardKernel(
             BFloat16,

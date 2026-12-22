@@ -517,7 +517,8 @@ def test_sm8x_varlen_block_sparse():
     torch.testing.assert_close(out.float(), ref.float(), atol=0.02, rtol=0.01)
 
     # Empty list must zero output (proves sparse walk is active, not dense fallback).
-    empty_bi = torch.zeros((1,), dtype=torch.int32, device=device)
+    # Reuse decl's total_blocks_cap capacity while setting all CSR offsets to zero.
+    empty_bi = torch.zeros_like(bi)
     empty_bo = torch.zeros((num_q_tiles + 1,), dtype=torch.int32, device=device)
     empty_out, _ = _run_varlen_prepared(
         decl,
