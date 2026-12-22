@@ -2799,9 +2799,7 @@ def _tuning_parameters(query, device):
         if query.activation_mode == "auto"
         else (query.activation_mode,),
         "mma_warps": (
-            (2, 4, 8, 12, 24)
-            if mxfp8_tc_gemv
-            else ((2, 4, 8) if sm8x_gemm else (2, 4))
+            (2, 4, 8, 12, 24) if mxfp8_tc_gemv else ((2, 4, 8) if sm8x_gemm else (2, 4))
         )
         if query.recipe == "mxfp8"
         else (None, 2, 4, 8, 16)

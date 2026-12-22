@@ -159,7 +159,7 @@ def test_non_sm8x_rejects_sm8x_gemm_and_keeps_contract(device, recipe):
         )
     cfg = TUNING.default_config(query, device)
     assert cfg.a16_backend != "sm8x_gemm"
-    assert TUNING.candidate_contract_version == 86
+    assert TUNING.candidate_contract_version == 87
 
 
 @pytest.mark.cpu_only
@@ -308,22 +308,40 @@ def test_sm8x_explicit_mxfp4_a16_large_m_uses_sm8x_gemm(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("device", SM8X_DEVICES)
 def test_sm8x_rejects_explicit_dsmem_and_pdl(device, monkeypatch):
-    q = _query(recipe="mxfp8", num_tokens=8, in_features=4096, out_features=1024)
-    for sk in (2, 4):
-        bad = BlockscaledConfig(
-            mode="a16",
-            tile_m=16,
-            tile_n=16,
-            tile_k=64,
-            split_k=sk,
-            mma_warps=4,
-            a16_backend="tc_gemv",
-            tc_gemv_dsmem=True,
+    for recipe in ("mxfp8", "nvfp4", "mxfp4"):
+        q = _query(recipe=recipe, num_tokens=8, in_features=4096, out_features=1024)
+        for sk in (2, 4, 8):
+            bad = BlockscaledConfig(
+                mode="a16",
+                tile_m=16,
+                tile_n=16,
+                tile_k=64,
+                split_k=sk,
+                mma_warps=4,
+                a16_backend="tc_gemv",
+                tc_gemv_dsmem=True,
+            )
+            with pytest.raises(ValueError, match=f"invalid {recipe.upper()} TC-GEMV"):
+                TUNING.validate_config(q, bad, device)
+            ok_false = replace(bad, tc_gemv_dsmem=False)
+            TUNING.validate_config(q, ok_false, device)
+
+    q_gemm = _query(recipe="nvfp4", num_tokens=512, in_features=4096, out_features=4096)
+    with pytest.raises(ValueError, match="invalid SM8x GEMM configuration"):
+        TUNING.validate_config(
+            q_gemm,
+            BlockscaledConfig(
+                mode="a16",
+                tile_m=64,
+                tile_n=128,
+                tile_k=64,
+                split_k=1,
+                mma_warps=8,
+                a16_backend="sm8x_gemm",
+                tc_gemv_evict_ck128=True,
+            ),
+            device,
         )
-        with pytest.raises(ValueError, match="invalid MXFP8 TC-GEMV"):
-            TUNING.validate_config(q, bad, device)
-        ok_false = replace(bad, tc_gemv_dsmem=False)
-        TUNING.validate_config(q, ok_false, device)
 
     with pytest.raises(ValueError, match="use_dsmem=True"):
         _mxfp8_tc_gemv.MXFP8MultiRowTCGemvKernel(
