@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import math
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
@@ -27,16 +29,76 @@ def _bf16_to_f32(h: int) -> float:
     return _u32_to_f32((h & 0xFFFF) << 16)
 
 
+def _parse_inline_asm_constraints(constraints: str) -> tuple[list[str], list[str]]:
+    tokens = [tok.strip() for tok in constraints.split(",") if tok.strip()]
+    outputs = [tok for tok in tokens if tok.startswith(("=", "+"))]
+    inputs = [tok for tok in tokens if not tok.startswith(("=", "+"))]
+    return outputs, inputs
+
+
+def _reg_class(constraint: str) -> str | None:
+    match = re.search(r"[a-zA-Z]", constraint)
+    return match.group(0) if match is not None else None
+
+
 @pytest.mark.cpu_only
 def test_sm8x_multi_output_inline_asm_uses_early_clobber():
-    """Multi-output SM8x PTX helpers must use '=&r' early-clobber outputs."""
-    assert dq._outputs(2) == "=&r,=&r"
-    assert dq._outputs(4) == "=&r,=&r,=&r,=&r"
-    int8_gemm_src = (
-        pathlib.Path(dq.__file__).with_name("_sm8x_int8_gemm.py").read_text()
-    )
-    assert '"=r,=r,r,r"' not in int8_gemm_src
-    assert '"=r,=r,r"' not in int8_gemm_src
+    """Multi-output SM8x PTX helpers sharing a register class with inputs must use '=&'."""
+    for n in (2, 3, 4):
+        assert dq._outputs(n) == ",".join(["=&r"] * n)
+
+    base_dir = pathlib.Path(dq.__file__).parent
+    allowed_dynamic = {"_scalar_asm", "_struct_asm", "_f32_asm"}
+    checked_calls = 0
+
+    for fname in ("_sm8x_dequant.py", "_sm8x_int8_gemm.py"):
+        tree = ast.parse((base_dir / fname).read_text(), filename=fname)
+        for func in ast.walk(tree):
+            if not isinstance(func, ast.FunctionDef):
+                continue
+            for node in ast.walk(func):
+                if (
+                    not isinstance(node, ast.Call)
+                    or not isinstance(node.func, ast.Attribute)
+                    or node.func.attr != "inline_asm"
+                ):
+                    continue
+                checked_calls += 1
+                constraint_arg = node.args[3]
+                if not (
+                    isinstance(constraint_arg, ast.Constant)
+                    and isinstance(constraint_arg.value, str)
+                ):
+                    assert func.name in allowed_dynamic, (
+                        f"{fname}:{func.name} uses non-literal inline_asm constraints"
+                    )
+                    continue
+                outputs, inputs = _parse_inline_asm_constraints(constraint_arg.value)
+                if len(outputs) < 2:
+                    continue
+                input_classes = {
+                    cls for tok in inputs if (cls := _reg_class(tok)) is not None
+                }
+                for out_tok in outputs:
+                    if _reg_class(out_tok) in input_classes:
+                        assert out_tok.startswith("=&"), (
+                            f"{fname}:{func.name} multi-output constraint "
+                            f"{constraint_arg.value!r} missing early-clobber on {out_tok!r}"
+                        )
+
+    assert checked_calls >= 20
+
+
+@pytest.mark.cpu_only
+def test_sm8x_act_workspace_validation_cpu():
+    """_act_workspace_ptrs rejects missing or host workspaces."""
+    from b12x.gemm.blockscaled._sm8x_int8_gemm import _act_workspace_ptrs
+
+    dev = torch.device("cuda", 0)
+    with pytest.raises(ValueError, match="workspace is required"):
+        _act_workspace_ptrs(None, 64, 256, dev)
+    with pytest.raises(ValueError, match="CUDA tensor"):
+        _act_workspace_ptrs(torch.empty((65536,), dtype=torch.uint8), 64, 256, dev)
 
 
 @pytest.mark.cpu_only
@@ -262,18 +324,13 @@ def _make_recipe_weight(recipe: str, n: int, k: int, device: torch.device):
 
     gen = torch.Generator(device="cpu").manual_seed(42 + n + k)
     if recipe == "q8_0":
-        w_f32 = torch.randn((n, k), generator=gen, dtype=torch.float32).to(device)
-        weight = blockscaled.pack_weight(w_f32, recipe="q8_0")
-        b = 128 if n % 128 == 0 else 8
-        q_vals = (
-            weight.values.view(torch.int8)
-            .view(n // b, k // 32, b, 32)
-            .permute(0, 2, 1, 3)
-            .reshape(n, k)
-            .float()
-        )
-        scales = weight.metadata.view(torch.float16).reshape(k // 32, n).T.float()
-        ref_w = q_vals * scales.repeat_interleave(32, dim=1)
+        from b12x.testing.q8_0_reference import dequantize_blocks
+
+        raw = torch.randint(0, 256, (n, k // 32, 34), generator=gen, dtype=torch.uint8)
+        scales = torch.randn((n, k // 32, 1), generator=gen).half() / 128
+        raw[..., :2] = scales.contiguous().view(torch.uint8)
+        weight = blockscaled.pack_weight(raw.to(device), recipe="q8_0")
+        ref_w = dequantize_blocks(raw).to(device)
         return weight, ref_w
 
     if recipe == "mxfp4":
@@ -284,7 +341,8 @@ def _make_recipe_weight(recipe: str, n: int, k: int, device: torch.device):
         exponents = torch.randint(
             122, 131, (n, k // 32), generator=gen, dtype=torch.uint8
         ).to(device)
-        weight = blockscaled.pack_weight(packed, exponents, recipe="mxfp4")
+        storage = swizzle_block_scale(exponents)
+        weight = blockscaled.pack_weight(packed, storage, recipe="mxfp4")
         lut = torch.tensor(
             [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
             device=device,
@@ -412,12 +470,15 @@ def test_sm8x_gemm_mxfp4_high_exponents_and_nan_propagation():
     ordinal = torch.cuda.current_device()
     m, n, k = 64, 128, 128
 
-    # 1. MXFP4 high UE8M0 exponents e in [233, 254] on all-zero weights must stay 0.0.
+    # 1. MXFP4 high UE8M0 exponents e in [233, 254] on all-zero weights must stay 0.0,
+    # and a non-zero e=233 block with small activations must stay finite and non-zero.
     packed_zero = torch.zeros((n, k // 2), dtype=torch.uint8, device=device)
     high_exp = torch.full((n, k // 32), 240, dtype=torch.uint8, device=device)
     high_exp[:, 0] = 233
     high_exp[:, 1] = 254
-    w_mxfp4 = blockscaled.pack_weight(packed_zero, high_exp, recipe="mxfp4")
+    w_mxfp4 = blockscaled.pack_weight(
+        packed_zero, swizzle_block_scale(high_exp), recipe="mxfp4"
+    )
     vals, scales, _, _ = _weight_parts(w_mxfp4)
     x_zero = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
     ws = torch.empty(
@@ -429,9 +490,31 @@ def test_sm8x_gemm_mxfp4_high_exponents_and_nan_propagation():
     assert torch.isfinite(out).all()
     assert torch.equal(out, torch.zeros_like(out))
 
+    # Non-zero e=233 weight (code 2 -> +1.0) in K-block 0 with tiny BF16 activation 1e-10.
+    packed_blk0 = torch.zeros((n, k // 2), dtype=torch.uint8, device=device)
+    packed_blk0[:, :16] = 0x22  # E2M1 code 2 (+1.0) for both nibbles
+    x_small = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+    x_small[:, :32] = 1e-10
+    w_mxfp4_nz = blockscaled.pack_weight(
+        packed_blk0, swizzle_block_scale(high_exp), recipe="mxfp4"
+    )
+    vals_nz, scales_nz, _, _ = _weight_parts(w_mxfp4_nz)
+    compile_sm8x_gemm(ordinal, "mxfp4", n, k)(
+        x_small, vals_nz, scales_nz, None, out, ws, None
+    )
+    torch.cuda.synchronize()
+    expected_val = (
+        float(x_small[0, 0].float().item()) * 32.0 * math.ldexp(1.0, 233 - 127)
+    )
+    assert torch.isfinite(out).all()
+    assert (out.float() > 0).all()
+    assert ((out.float() - expected_val).abs().max().item() / expected_val) < 0.02
+
     # 2. MXFP4 UE8M0 e == 255 (NaN) propagates NaN.
     nan_exp = torch.full((n, k // 32), 255, dtype=torch.uint8, device=device)
-    w_mxfp4_nan = blockscaled.pack_weight(packed_zero, nan_exp, recipe="mxfp4")
+    w_mxfp4_nan = blockscaled.pack_weight(
+        packed_zero, swizzle_block_scale(nan_exp), recipe="mxfp4"
+    )
     vals_n, scales_n, _, _ = _weight_parts(w_mxfp4_nan)
     compile_sm8x_gemm(ordinal, "mxfp4", n, k)(
         x_zero, vals_n, scales_n, None, out, ws, None
@@ -487,17 +570,68 @@ def test_sm8x_gemm_mxfp4_high_exponents_and_nan_propagation():
     assert torch.isnan(s_k32[1, 1]) and torch.isfinite(s_k32[0]).all()
 
 
-@pytest.mark.parametrize("m", [1, 17, 73])
-def test_sm8x_w8a8_per_channel_gemm_refcheck(m: int):
+def test_sm8x_gemm_workspace_validation_gpu():
+    """compile_sm8x_gemm validates workspace presence, contiguity, alignment, and size."""
+    _require_sm80_plus()
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.gemm.blockscaled._sm8x_int8_gemm import (
+        compile_sm8x_gemm,
+        sm8x_gemm_workspace_bytes,
+    )
+
+    device = torch.device("cuda")
+    ordinal = torch.cuda.current_device()
+    m, n, k = 64, 128, 128
+    weight, _ = _make_recipe_weight("mxfp4", n, k, device)
+    vals, scales, _, _ = _weight_parts(weight)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=device)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    runner = compile_sm8x_gemm(ordinal, "mxfp4", n, k)
+    need = sm8x_gemm_workspace_bytes("mxfp4", m, k)
+
+    with pytest.raises(ValueError, match="workspace is required"):
+        runner(x, vals, scales, None, out, None, None)
+
+    small_ws = torch.empty((need - 1,), dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="workspace needs"):
+        runner(x, vals, scales, None, out, small_ws, None)
+
+    big_ws = torch.empty((need + 32,), dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        runner(x, vals, scales, None, out, big_ws[1 : need + 1], None)
+
+    noncontig_ws = torch.empty((need, 2), dtype=torch.uint8, device=device)[:, 0]
+    with pytest.raises(ValueError, match="contiguous"):
+        runner(x, vals, scales, None, out, noncontig_ws, None)
+
+
+@pytest.mark.parametrize(
+    "m,n,k,expected_tile_m",
+    [
+        (1, 256, 256, 64),
+        (17, 256, 256, 64),
+        (73, 256, 256, 64),
+        (1024, 4096, 256, 128),
+    ],
+    ids=["m1_tm64", "m17_tm64", "m73_tm64", "m1024_tm128"],
+)
+def test_sm8x_w8a8_per_channel_gemm_refcheck(
+    m: int, n: int, k: int, expected_tile_m: int
+):
     """Execute standalone sm8x_w8a8_per_channel_gemm + per-row quantizer on GPU."""
     _require_sm80_plus()
     from b12x.gemm.blockscaled._sm8x_int8_gemm import (
+        _TILE_N,
+        _pick_tile_m,
         quantize_bf16_to_int8_per_row,
         sm8x_w8a8_per_channel_gemm,
     )
 
     device = torch.device("cuda")
-    n, k = 256, 256
+    ordinal = torch.cuda.current_device()
+    assert (
+        _pick_tile_m(m, (n + _TILE_N - 1) // _TILE_N, ordinal, True) == expected_tile_m
+    )
     x = torch.randn((m, k), dtype=torch.bfloat16, device=device)
     q_a = torch.empty((m, k), dtype=torch.int8, device=device)
     s_a = torch.empty((m,), dtype=torch.float32, device=device)
@@ -538,6 +672,7 @@ def test_sm8x_blockscaled_plan_end_to_end(
     import torch.nn.functional as F
 
     from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation.types import require_prepared
     from tests.experimental.b12x.gemm._blockscaled import prepared
 
     device = torch.device("cuda")
@@ -561,10 +696,11 @@ def test_sm8x_blockscaled_plan_end_to_end(
         source_activation=source_activation,
         out=out,
     ) as plan:
+        state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
         expected_backend = "tc_gemv" if m <= 32 else "sm8x_gemm"
-        assert plan.config.a16_backend == expected_backend
+        assert state.config.a16_backend == expected_backend
         values, scales, global_scale, _ = _weight_parts(weight)
-        plan.state.run(source, values, scales, global_scale, out=out)
+        state.run(source, values, scales, global_scale, out=out)
         torch.cuda.synchronize()
         rel_err = float(
             torch.linalg.vector_norm(out.float() - expected.float())

@@ -1585,7 +1585,9 @@ def _validate_config(query, config, device):
         and query.recipe == "mxfp4"
         and config.a16_backend not in ("tc_gemv", "sm8x_gemm")
     ):
-        raise ValueError("MXFP4 A16 execution requires the tc_gemv backend")
+        raise ValueError(
+            "MXFP4 A16 execution requires the tc_gemv or sm8x_gemm backend"
+        )
     if config.a16_backend == "sm8x_gemm":
         if not sm8x_gemm_eligible(query, device):
             raise ValueError("SM8x GEMM backend is ineligible for this query")

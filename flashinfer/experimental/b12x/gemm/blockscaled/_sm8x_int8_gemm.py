@@ -1896,9 +1896,11 @@ def _act_workspace_bytes(m: int, k: int) -> int:
 def _act_workspace_ptrs(workspace, m: int, k: int, device):
     need = _act_workspace_bytes(m, k)
     if workspace is None:
-        buf = torch.empty((max(need, 1),), dtype=torch.uint8, device=device)
-        base = buf.data_ptr()
-        return base, base + align_up(m * k, SCRATCH_ALIGN_BYTES), buf
+        raise ValueError(
+            f"workspace is required and needs {need} bytes "
+            "(see sm8x_gemm_workspace_bytes)"
+        )
+    _check("workspace", workspace, None, device, align=16)
     nbytes = workspace.numel() * workspace.element_size()
     if nbytes < need:
         raise ValueError(
@@ -1906,7 +1908,7 @@ def _act_workspace_ptrs(workspace, m: int, k: int, device):
             "(see sm8x_gemm_workspace_bytes)"
         )
     base = workspace.data_ptr()
-    return base, base + align_up(m * k, SCRATCH_ALIGN_BYTES), workspace
+    return base, base + align_up(m * k, SCRATCH_ALIGN_BYTES)
 
 
 def sm8x_w8a8_per_channel_gemm(
@@ -1968,7 +1970,12 @@ def compile_sm8x_gemm(
     *,
     alpha_reciprocal: bool = False,
 ):
-    """Compile and return a prepared SM8x GEMM runner for ``blockscaled``."""
+    """Compile and return a prepared SM8x GEMM runner for ``blockscaled``.
+
+    For ``q8_0``, ``mxfp4``, and ``nvfp4``, the returned runner requires a
+    caller-owned, contiguous, 16-byte-aligned CUDA ``workspace`` of at least
+    ``sm8x_gemm_workspace_bytes(recipe, m, k)`` bytes on ``source.device``.
+    """
     n = int(out_features)
     k = int(in_features)
     if recipe == "q8_0":
@@ -1983,9 +1990,7 @@ def compile_sm8x_gemm(
             m = int(source.shape[0])
             if m == 0:
                 return
-            q_ptr, sa_ptr, _keepalive = _act_workspace_ptrs(
-                workspace, m, k, source.device
-            )
+            q_ptr, sa_ptr = _act_workspace_ptrs(workspace, m, k, source.device)
             s = cuda_stream_to_int(stream)
             quant_ptrs(source.data_ptr(), q_ptr, sa_ptr, m, s)
             gemm_ptrs(
@@ -2012,9 +2017,7 @@ def compile_sm8x_gemm(
             m = int(source.shape[0])
             if m == 0:
                 return
-            q_ptr, sa_ptr, _keepalive = _act_workspace_ptrs(
-                workspace, m, k, source.device
-            )
+            q_ptr, sa_ptr = _act_workspace_ptrs(workspace, m, k, source.device)
             s = cuda_stream_to_int(stream)
             gs_ptr = (
                 scale_bytes.data_ptr()
