@@ -12,6 +12,10 @@ registers via exact BF16 bias subtraction, contracts against up to 4x8 = 32
 BF16 activation rows via ``bf16_mma_m16n8k16_f32`` per 32-element block, and
 applies the FP16 block scale in FP32 to the block accumulator.
 
+On SM8x (SM80/SM86/SM89) targets the BF16 bias subtraction (``sub.rn.bf16x2``,
+absent from SM8x PTX) is replaced by an exact ``cvt.rn.f32.s32`` +
+``cvt.rn.bf16x2.f32`` conversion (``_sm8x_dequant.int8x4_to_bf16x2x2_sm8x``).
+
 When ``split_k > 1``, each CTA writes FP32 partials to caller workspace scratch
 with write-back stores and the last arriving CTA per 16-row N-tile completes
 the reduction and output write inside the same kernel launch.
@@ -42,6 +46,8 @@ from b12x._lib.utils.device import (
     zero_u32_async,
 )
 from b12x._lib.utils.pointers import make_ptr
+
+from ._sm8x_dequant import int8x4_to_bf16x2x2_sm8x, is_sm8x_target
 
 Q8_0_TC_GEMV_MAX_ROWS = 32
 _LANES = 32
@@ -191,6 +197,14 @@ def _int8x4_to_bf16x2x2(packed4: Uint32, *, loc=None, ip=None):
     )
 
 
+@cute.jit
+def _int8x4_to_bf16x2x2_select(packed4: Uint32, sm8x: cutlass.Constexpr[bool] = False):
+    """Pick the SM12x ``sub.rn.bf16x2`` path or the SM8x FP32 ``cvt`` path."""
+    if cutlass.const_expr(sm8x):
+        return int8x4_to_bf16x2x2_sm8x(packed4)
+    return _int8x4_to_bf16x2x2(packed4)
+
+
 @dsl_user_op
 def _st_global_wb_v4_f32(
     addr: Int64,
@@ -287,7 +301,9 @@ class Q8_0MultiRowTCGemvKernel:
         max_m_tiles: int,
         split_k: int = 1,
         warps: int = 8,
+        sm8x: bool = False,
     ):
+        self.sm8x = bool(sm8x)
         self.n = int(n)
         self.k = int(in_features)
         self.max_m_tiles = int(max_m_tiles)
@@ -458,10 +474,10 @@ class Q8_0MultiRowTCGemvKernel:
                     )
                 pa0, pa1, pb0, pb1 = lw[u]
                 da, db = ls[u]
-                wa0, wa1 = _int8x4_to_bf16x2x2(pa0)
-                wa2, wa3 = _int8x4_to_bf16x2x2(pa1)
-                wb0, wb1 = _int8x4_to_bf16x2x2(pb0)
-                wb2, wb3 = _int8x4_to_bf16x2x2(pb1)
+                wa0, wa1 = _int8x4_to_bf16x2x2_select(pa0, sm8x=self.sm8x)
+                wa2, wa3 = _int8x4_to_bf16x2x2_select(pa1, sm8x=self.sm8x)
+                wb0, wb1 = _int8x4_to_bf16x2x2_select(pb0, sm8x=self.sm8x)
+                wb2, wb3 = _int8x4_to_bf16x2x2_select(pb1, sm8x=self.sm8x)
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     x0, x1, x2, x3 = ux[mt]
                     b0, b1, b2, b3 = bf16_mma_m16n8k16_f32(
@@ -623,10 +639,13 @@ def compile_q8_0_tc_gemv(
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     eff_warps = effective_q8_0_tc_gemv_warps(in_features, split_k, warps)
+    sm8x = is_sm8x_target(ordinal)
     kernel = Q8_0MultiRowTCGemvKernel(
-        n, in_features, max_m_tiles, split_k=split_k, warps=eff_warps
+        n, in_features, max_m_tiles, split_k=split_k, warps=eff_warps, sm8x=sm8x
     )
     key = (int(n), int(in_features), max_m_tiles, int(split_k), eff_warps)
+    if sm8x:
+        key = (*key, "sm8x")
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
