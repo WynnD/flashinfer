@@ -150,6 +150,13 @@ def is_half_bit_trellis(bits: TrellisBits) -> bool:
     return trellis_half_bits(bits) % 2 == 1
 
 
+def is_mul1_only_trellis_bits(bits: TrellisBits) -> bool:
+    """Return True when ``bits`` is defined only for the ``mul1`` codebook (1, 1.5, 2.5, 3.5)."""
+
+    canonical = normalize_trellis_bits(bits)
+    return canonical == 1 or is_half_bit_trellis(canonical)
+
+
 def trellis_tile_i16(bits: TrellisBits) -> int:
     """Number of int16 words per 256-code tile (``8 * half_bits``)."""
 
@@ -271,81 +278,39 @@ def normalize_w4a8_arm_codebook(codebook: str) -> str:
     )
 
 
+_RANGE_RESTRICTED_CODEBOOKS: dict[str, tuple[tuple[int, ...], str]] = {
+    LUT_E4M3: ((2, 3, 4), "lut_e4m3 is defined only for K2/K3/K4"),
+    LUT_FP16: ((5, 6), "lut_fp16 is defined only for uniform K5/K6"),
+    PROCEDURAL_NPK: ((2, 3, 4, 5), "procedural_npk is defined only for K2/K3/K4/K5"),
+}
+
+
 def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
     """Reject (codebook, bitrate) pairs the decoders do not define.
 
     1 bpw and half-bit rates (1.5, 2.5, 3.5 bpw) are defined only for ``mul1``.
-    Integer ``mcg`` and ``mul1`` decode K1..K6; the lookup-table and
-    procedural-NPK codebooks are defined only on their construction ranges.
+    Integer ``mcg`` decodes K2..K6 and ``mul1`` decodes K1..K6; the
+    lookup-table and procedural-NPK codebooks are defined only on their
+    construction ranges.
     """
 
-    if codebook == LUT_E4M3:
+    restricted = _RANGE_RESTRICTED_CODEBOOKS.get(codebook)
+    if restricted is not None:
+        allowed_bits, message = restricted
         try:
             canonical = normalize_trellis_bits(bits)
         except ValueError as exc:
-            raise ValueError(
-                f"lut_e4m3 is defined only for K2/K3/K4, got {bits!r}"
-            ) from exc
-        if is_half_bit_trellis(canonical):
-            raise ValueError(
-                f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
-                f"got codebook {codebook!r}"
-            )
-        if canonical == 1:
-            raise ValueError(
-                f"1-bit trellis rate is defined only for 'mul1', "
-                f"got codebook {codebook!r}"
-            )
-        if canonical not in (2, 3, 4):
-            raise ValueError("lut_e4m3 is defined only for K2/K3/K4")
-        return
-    if codebook == LUT_FP16:
-        try:
-            canonical = normalize_trellis_bits(bits)
-        except ValueError as exc:
-            raise ValueError(
-                f"lut_fp16 is defined only for uniform K5/K6, got {bits!r}"
-            ) from exc
-        if is_half_bit_trellis(canonical):
-            raise ValueError(
-                f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
-                f"got codebook {codebook!r}"
-            )
-        if canonical == 1:
-            raise ValueError(
-                f"1-bit trellis rate is defined only for 'mul1', "
-                f"got codebook {codebook!r}"
-            )
-        if canonical not in (5, 6):
-            raise ValueError("lut_fp16 is defined only for uniform K5/K6")
-        return
-    if codebook == PROCEDURAL_NPK:
-        try:
-            canonical = normalize_trellis_bits(bits)
-        except ValueError as exc:
-            raise ValueError(
-                f"procedural_npk is defined only for K2/K3/K4/K5, got {bits!r}"
-            ) from exc
-        if is_half_bit_trellis(canonical):
-            raise ValueError(
-                f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
-                f"got codebook {codebook!r}"
-            )
-        if canonical == 1:
-            raise ValueError(
-                f"1-bit trellis rate is defined only for 'mul1', "
-                f"got codebook {codebook!r}"
-            )
-        if canonical not in (2, 3, 4, 5):
-            raise ValueError("procedural_npk is defined only for K2/K3/K4/K5")
-        return
-    canonical = normalize_trellis_bits(bits)
-    if canonical == 1 and codebook != MUL1:
-        raise ValueError(
-            f"1-bit trellis rate is defined only for 'mul1', got codebook {codebook!r}"
-        )
+            raise ValueError(f"{message}, got {bits!r}") from exc
+    else:
+        canonical = normalize_trellis_bits(bits)
     if is_half_bit_trellis(canonical) and codebook != MUL1:
         raise ValueError(
             f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
             f"got codebook {codebook!r}"
         )
+    if canonical == 1 and codebook != MUL1:
+        raise ValueError(
+            f"1-bit trellis rate is defined only for 'mul1', got codebook {codebook!r}"
+        )
+    if restricted is not None and canonical not in allowed_bits:
+        raise ValueError(message)

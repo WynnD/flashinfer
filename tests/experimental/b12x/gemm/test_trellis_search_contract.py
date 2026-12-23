@@ -534,7 +534,7 @@ SM87_DEVICE = DeviceIdentity("nvidia", (8, 7), 16, "SM87")
 
 
 @pytest.mark.parametrize("device", (SM80_DEVICE, SM86_DEVICE, SM89_DEVICE))
-@pytest.mark.parametrize("bits", (1.5, 2, 2.5, 3, 3.5, 4, 5, 6))
+@pytest.mark.parametrize("bits", (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6))
 @pytest.mark.parametrize("rows", (1, 4, 8))
 @pytest.mark.parametrize("dtype", ("float16", "bfloat16"))
 def test_small_m_gemv_eligible_defaults_and_smem_contract(device, bits, rows, dtype):
@@ -903,7 +903,6 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
     import torch
 
     from b12x.gemm.trellis_linear import _small_m_gemv as mod
-    from b12x.moe._shared.kernels.w4a16.kernel import execution as exec_mod
 
     class _FakeCudaTensor(torch.Tensor):
         @staticmethod
@@ -984,7 +983,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
     non_contig = _FakeCudaTensor(
         torch.zeros((128, 2), dtype=torch.bfloat16).t(), ptr=0x1000, dev=dev
     )
-    with pytest.raises(ValueError, match="contiguous, 8-byte-aligned"):
+    with pytest.raises(ValueError, match="contiguous, 2-byte-aligned"):
         mod.run_small_m_gemv(
             non_contig,
             weight,
@@ -994,11 +993,11 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
             output=out,
         )
 
-    # Misaligned x rejected.
+    # Odd-byte misaligned x rejected.
     misaligned_x = _FakeCudaTensor(
-        torch.zeros((2, 128), dtype=torch.bfloat16), ptr=0x1002, dev=dev
+        torch.zeros((2, 128), dtype=torch.bfloat16), ptr=0x1001, dev=dev
     )
-    with pytest.raises(ValueError, match="contiguous, 8-byte-aligned"):
+    with pytest.raises(ValueError, match="contiguous, 2-byte-aligned"):
         mod.run_small_m_gemv(
             misaligned_x,
             weight,
@@ -1143,7 +1142,7 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
     monkeypatch.setattr(
         mod, "run_compiled", lambda compiled, args: launched.append((compiled, args))
     )
-    monkeypatch.setattr(exec_mod, "_trellis_dense_buffer", lambda *a, **kw: out)
+    monkeypatch.setattr(mod, "_trellis_dense_buffer", lambda *a, **kw: out)
     res = mod.run_small_m_gemv(
         x,
         weight,
@@ -1155,3 +1154,18 @@ def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(
     assert res is out
     assert entered_devices[-1] == dev
     assert len(launched) == 1 and launched[0][0] is marker
+
+    # A 2-byte-aligned BF16 slice is accepted by the scalar-2-byte-read kernel.
+    aligned_bf16_slice = _FakeCudaTensor(
+        torch.zeros((2, 128), dtype=torch.bfloat16), ptr=0x1002, dev=dev
+    )
+    res_slice = mod.run_small_m_gemv(
+        aligned_bf16_slice,
+        weight,
+        compiled=compiled_sk4,
+        partials=partials,
+        counters=counters,
+        output=out,
+    )
+    assert res_slice is out
+    assert len(launched) == 2 and launched[1][0] is marker

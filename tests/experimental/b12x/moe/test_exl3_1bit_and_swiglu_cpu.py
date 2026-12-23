@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import json
+import os
 import random
+import subprocess
+import sys
 
 import pytest
+import torch
 
 from b12x.moe._shared.kernels import exl3_small_m_moe as moe_mod
 from b12x.moe._shared.trellis_codebooks import (
@@ -153,3 +159,464 @@ def test_lane_geom_bits_1_reference_all_lanes():
             reference_merge = (words[first_word] << 32) | words[last_word]
             expected = (reference_merge >> extra_shift) & 0xFFFF
             assert got == expected, (lane, slot, got, expected)
+
+
+class _FakeCudaTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, base: torch.Tensor, *, ptr: int, dev: torch.device):
+        obj = torch.Tensor._make_subclass(cls, base, require_grad=False)
+        obj._fake_ptr = ptr
+        obj._fake_dev = dev
+        return obj
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+    @property
+    def device(self) -> torch.device:
+        return self._fake_dev
+
+    def data_ptr(self) -> int:
+        return self._fake_ptr
+
+
+def test_prepare_exl3_small_m_swiglu_moe_validates_and_forwards_geometry(monkeypatch):
+    calls = []
+
+    def fake_w13(*args, **kwargs):
+        calls.append(("w13", args, kwargs))
+        return "w13_compiled"
+
+    def fake_w2(*args, **kwargs):
+        calls.append(("w2", args, kwargs))
+        return "w2_compiled"
+
+    monkeypatch.setattr(moe_mod, "compile_moe_small_m_swiglu_w13_bridge", fake_w13)
+    monkeypatch.setattr(moe_mod, "compile_moe_small_m_w2_reduce", fake_w2)
+
+    for kwargs, match in (
+        (
+            {"top_k": 2, "gate_bits": 1, "up_bits": 1, "down_bits": 1},
+            "required",
+        ),
+        (
+            {
+                "size_k": 256,
+                "hidden_size": 512,
+                "size_n": 256,
+                "top_k": 2,
+                "gate_bits": 1,
+                "up_bits": 1,
+                "down_bits": 1,
+            },
+            "disagree",
+        ),
+        (
+            {
+                "size_k": 256,
+                "size_n": 256,
+                "intermediate_size": 512,
+                "top_k": 2,
+                "gate_bits": 1,
+                "up_bits": 1,
+                "down_bits": 1,
+            },
+            "disagree",
+        ),
+        (
+            {
+                "size_k": 256,
+                "size_n": 256,
+                "top_k": 2,
+                "gate_bits": 1,
+                "up_bits": 1,
+                "down_bits": 1,
+                "in_dtype_name": "float32",
+            },
+            "input dtype",
+        ),
+        (
+            {
+                "size_k": 256,
+                "size_n": 256,
+                "top_k": 2,
+                "gate_bits": 1,
+                "up_bits": 1,
+                "down_bits": 1,
+                "out_dtype_name": "float32",
+            },
+            "output dtype",
+        ),
+        (
+            {
+                "size_k": 256,
+                "size_n": 256,
+                "top_k": 2,
+                "gate_bits": 2.25,
+                "up_bits": 1,
+                "down_bits": 1,
+            },
+            "trellis bitrate",
+        ),
+        (
+            {
+                "size_k": 256,
+                "size_n": 256,
+                "top_k": 2,
+                "gate_bits": 1,
+                "up_bits": 1,
+                "down_bits": 7,
+            },
+            "trellis bitrate",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            moe_mod.prepare_exl3_small_m_swiglu_moe(**kwargs)
+    # The incomplete-hidden call needs the aliases as well.
+    with pytest.raises(ValueError, match="required"):
+        moe_mod.prepare_exl3_small_m_swiglu_moe(
+            hidden_size=256, top_k=2, gate_bits=1, up_bits=1, down_bits=1
+        )
+    assert not calls
+
+    result = moe_mod.prepare_exl3_small_m_swiglu_moe(
+        hidden_size=256,
+        intermediate_size=512,
+        top_k=3,
+        gate_bits=1,
+        up_bits=1.5,
+        down_bits=2,
+        in_dtype_name="float16",
+        out_dtype_name="bfloat16",
+        device_ordinal=1,
+        warps_k=8,
+        split_k=2,
+    )
+    assert result == ("w13_compiled", "w2_compiled")
+    assert [name for name, _, _ in calls] == ["w13", "w2"]
+    assert calls[0][1] == (256, 512, 3, 1, 1.5, "float16", 1)
+    assert calls[0][2] == {"warps_k": 8}
+    assert calls[1][1] == (512, 256, 3, 2, "bfloat16", 1)
+    assert calls[1][2] == {"warps_k": 8, "split_k": 2}
+
+
+def test_run_exl3_small_m_swiglu_moe_validation_and_device_context(monkeypatch):
+    dev = torch.device("cuda", 1)
+    hidden = _FakeCudaTensor(
+        torch.zeros((3, 256), dtype=torch.bfloat16), ptr=0x1000, dev=dev
+    )
+    w_gate_suh = _FakeCudaTensor(
+        torch.ones((4, 256), dtype=torch.float16), ptr=0x2000, dev=dev
+    )
+    w_gate_trellis = _FakeCudaTensor(
+        torch.zeros((4, 16, 16, 16), dtype=torch.int16), ptr=0x3000, dev=dev
+    )
+    w_gate_svh = _FakeCudaTensor(
+        torch.ones((4, 256), dtype=torch.float16), ptr=0x4000, dev=dev
+    )
+    w_up_suh = _FakeCudaTensor(
+        torch.ones((4, 256), dtype=torch.float16), ptr=0x5000, dev=dev
+    )
+    w_up_trellis = _FakeCudaTensor(
+        torch.zeros((4, 16, 16, 24), dtype=torch.int16), ptr=0x6000, dev=dev
+    )
+    w_up_svh = _FakeCudaTensor(
+        torch.ones((4, 256), dtype=torch.float16), ptr=0x7000, dev=dev
+    )
+    w_down_suh = _FakeCudaTensor(
+        torch.ones((4, 256), dtype=torch.float16), ptr=0x8000, dev=dev
+    )
+    w_down_trellis = _FakeCudaTensor(
+        torch.zeros((4, 16, 16, 16), dtype=torch.int16), ptr=0x9000, dev=dev
+    )
+    w_down_svh = _FakeCudaTensor(
+        torch.ones((4, 256), dtype=torch.float16), ptr=0xA000, dev=dev
+    )
+    topk_ids = _FakeCudaTensor(
+        torch.zeros((3, 2), dtype=torch.int32), ptr=0xB000, dev=dev
+    )
+    topk_weights = _FakeCudaTensor(
+        torch.ones((3, 2), dtype=torch.float32), ptr=0xC000, dev=dev
+    )
+    w2_in = _FakeCudaTensor(
+        torch.zeros((6, 256), dtype=torch.float16), ptr=0xD000, dev=dev
+    )
+    partials = _FakeCudaTensor(
+        torch.zeros((12, 256), dtype=torch.float32), ptr=0xE000, dev=dev
+    )
+    counters = _FakeCudaTensor(
+        torch.zeros((1024,), dtype=torch.uint32), ptr=0xF000, dev=dev
+    )
+    output = _FakeCudaTensor(
+        torch.zeros((3, 256), dtype=torch.bfloat16), ptr=0x11000, dev=dev
+    )
+    w13_compiled = moe_mod.MoESmallMSwiGLUW13CompileResult(
+        compiled="w13",
+        size_k=256,
+        size_n=256,
+        top_k=2,
+        gate_bits=1,
+        up_bits=1.5,
+        in_dtype_name="bfloat16",
+        warps_k=4,
+    )
+    w2_compiled = moe_mod.MoESmallMW2CompileResult(
+        compiled="w2",
+        size_k=256,
+        size_n=256,
+        top_k=2,
+        bits=1,
+        out_dtype_name="bfloat16",
+        warps_k=4,
+        split_k=2,
+    )
+    base_kwargs = dict(
+        hidden=hidden,
+        w_gate_suh=w_gate_suh,
+        w_gate_trellis=w_gate_trellis,
+        w_gate_svh=w_gate_svh,
+        w_up_suh=w_up_suh,
+        w_up_trellis=w_up_trellis,
+        w_up_svh=w_up_svh,
+        w_down_suh=w_down_suh,
+        w_down_trellis=w_down_trellis,
+        w_down_svh=w_down_svh,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        w2_in=w2_in,
+        partials=partials,
+        counters=counters,
+        output=output,
+        w13_compiled=w13_compiled,
+        w2_compiled=w2_compiled,
+    )
+
+    with pytest.raises(TypeError, match="MoESmallMSwiGLUW13CompileResult"):
+        moe_mod.run_exl3_small_m_swiglu_moe(**{**base_kwargs, "w13_compiled": "w13"})
+    with pytest.raises(TypeError, match="MoESmallMW2CompileResult"):
+        moe_mod.run_exl3_small_m_swiglu_moe(**{**base_kwargs, "w2_compiled": "w2"})
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "hidden": _FakeCudaTensor(
+                    torch.zeros((3, 256), dtype=torch.bfloat16), ptr=0x1002, dev=dev
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "w_gate_trellis": _FakeCudaTensor(
+                    torch.zeros((4, 16, 16, 16), dtype=torch.int16),
+                    ptr=0x3008,
+                    dev=dev,
+                ),
+            }
+        )
+    with pytest.raises(TypeError, match="w_gate_svh must be float16"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "w_gate_svh": _FakeCudaTensor(
+                    torch.ones((4, 256), dtype=torch.bfloat16), ptr=0x4000, dev=dev
+                ),
+            }
+        )
+    with pytest.raises(
+        TypeError, match="w_down_trellis must be int16/uint16/int32/uint32"
+    ):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "w_down_trellis": _FakeCudaTensor(
+                    torch.zeros((4, 16, 16, 16), dtype=torch.int8),
+                    ptr=0x9000,
+                    dev=dev,
+                ),
+            }
+        )
+    with pytest.raises(TypeError, match="hidden must be fp16 or bf16"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "hidden": _FakeCudaTensor(
+                    torch.zeros((3, 256), dtype=torch.float32), ptr=0x1000, dev=dev
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="matching 2D hidden and output"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "output": _FakeCudaTensor(
+                    torch.zeros((2, 256), dtype=torch.bfloat16), ptr=0x11000, dev=dev
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="w_gate_svh must have shape"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "w_gate_svh": _FakeCudaTensor(
+                    torch.ones((3, 256), dtype=torch.float16), ptr=0x4000, dev=dev
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="w_gate_trellis has"):
+        moe_mod.run_exl3_small_m_swiglu_moe(
+            **{
+                **base_kwargs,
+                "w_gate_trellis": _FakeCudaTensor(
+                    torch.zeros((4, 16, 16, 8), dtype=torch.int16),
+                    ptr=0x3000,
+                    dev=dev,
+                ),
+            }
+        )
+
+    entered = []
+    launched = []
+
+    @contextmanager
+    def fake_cuda_device(d):
+        entered.append(d)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(moe_mod, "current_cuda_stream", lambda: "stream")
+    monkeypatch.setattr(
+        moe_mod,
+        "run_compiled",
+        lambda compiled, args: launched.append((compiled, args)),
+    )
+    res = moe_mod.run_exl3_small_m_swiglu_moe(**base_kwargs)
+    assert res is output
+    assert entered == [dev]
+    assert [c for c, _ in launched] == ["w13", "w2"]
+    for _, args in launched:
+        assert int(args[-2]) == 4
+        assert int(args[-3]) == 6
+        assert args[-1] == "stream"
+
+
+_OFFLINE_COMPILE_WORKER = r"""
+import json
+import multiprocessing
+import os
+import sys
+
+cfg = json.loads(sys.argv[1])
+arch = tuple(cfg["arch"])
+sm_count = int(cfg["sm_count"])
+smem = int(cfg["smem"])
+
+from b12x._lib import compile_pool, compiler
+
+compile_pool._initialize_worker(
+    0,
+    arch,
+    "00000000-0000-0000-0000-000000000000",
+    f"Offline SM{arch[0]}{arch[1]}",
+    sm_count,
+    smem,
+    smem,
+    multiprocessing.get_context("spawn").Array("q", (0, 0)),
+)
+compiler._OFFLINE_CUTE_NO_JIT = True
+
+from b12x._lib import hadamard
+from b12x.gemm.trellis_linear._small_m_gemv import compile_small_m_gemv
+from b12x.moe._shared.kernels.exl3_small_m_moe import (
+    compile_moe_small_m_swiglu_w13_bridge,
+    compile_moe_small_m_w2_reduce,
+)
+
+compile_small_m_gemv(
+    m_rows=2,
+    size_k=256,
+    size_n=256,
+    bits=1,
+    in_dtype_name="bfloat16",
+    out_dtype_name="bfloat16",
+    sm_count=sm_count,
+    device_ordinal=0,
+)
+compile_moe_small_m_swiglu_w13_bridge(
+    size_k=256,
+    size_n=256,
+    top_k=2,
+    gate_bits=1,
+    up_bits=1.5,
+    in_dtype_name="bfloat16",
+    device_ordinal=0,
+    warps_k=4,
+)
+compile_moe_small_m_w2_reduce(
+    size_k=256,
+    size_n=256,
+    top_k=2,
+    bits=1,
+    out_dtype_name="bfloat16",
+    device_ordinal=0,
+    warps_k=4,
+    split_k=1,
+)
+hadamard._compile_expert_swiglu_bridge(0)
+
+cache_root = os.environ["B12X_COMPILE_CACHE_DIR"]
+o_sizes = []
+for root, _, filenames in os.walk(cache_root):
+    for fn in filenames:
+        if fn.endswith(".o"):
+            o_sizes.append(os.path.getsize(os.path.join(root, fn)))
+print(
+    json.dumps(
+        {
+            "o_count": len(o_sizes),
+            "o_non_empty": sum(1 for size in o_sizes if size > 0),
+        }
+    )
+)
+"""
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "arch,sm_count,cute_arch",
+    [
+        ((8, 0), 108, "sm_80"),
+        ((8, 6), 82, "sm_86"),
+        ((8, 9), 128, "sm_89"),
+        ((12, 0), 148, "sm_120a"),
+        ((12, 1), 48, "sm_121a"),
+    ],
+)
+def test_offline_compilation_exl3_small_m_paths_across_archs(
+    tmp_path, arch, sm_count, cute_arch
+):
+    pytest.importorskip("triton")
+    pytest.importorskip("cutlass")
+    b12x_cache = tmp_path / "b12x_cache"
+    triton_cache = tmp_path / "triton_cache"
+    b12x_cache.mkdir()
+    triton_cache.mkdir()
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["B12X_COMPILE_CACHE_DIR"] = str(b12x_cache)
+    env["TRITON_CACHE_DIR"] = str(triton_cache)
+    env["CUTE_DSL_ARCH"] = cute_arch
+    payload = json.dumps({"arch": list(arch), "sm_count": sm_count, "smem": 101376})
+    proc = subprocess.run(
+        [sys.executable, "-c", _OFFLINE_COMPILE_WORKER, payload],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{cute_arch} offline compile failed:\n{proc.stderr}"
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["o_non_empty"] >= 4, result

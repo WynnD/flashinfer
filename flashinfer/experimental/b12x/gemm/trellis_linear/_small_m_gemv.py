@@ -56,6 +56,7 @@ from b12x.moe._shared.kernels.trellis_ring import (
     trellis256_half_lane_geom_pair,
     trellis256_lane_geom_bits,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.execution import _trellis_dense_buffer
 from b12x.moe._shared.trellis_codebooks import (
     MUL1,
     TRELLIS256_BITS,
@@ -732,7 +733,7 @@ def compile_small_m_gemv(
         device_ordinal,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=cache_key)
-    p_x = make_ptr(in_dt, 16, cute.AddressSpace.gmem, assumed_align=8)
+    p_x = make_ptr(in_dt, 16, cute.AddressSpace.gmem, assumed_align=2)
     p_suh = make_ptr(Float16, 16, cute.AddressSpace.gmem, assumed_align=8)
     p_svh = make_ptr(Float16, 16, cute.AddressSpace.gmem, assumed_align=8)
     with torch.cuda.device(device_ordinal):
@@ -748,7 +749,7 @@ def compile_small_m_gemv(
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.trellis_linear.small_m_gemv",
-                1,
+                2,
                 (
                     m_rows,
                     size_k,
@@ -793,8 +794,6 @@ def run_small_m_gemv(
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute one prepared fused small-M EXL3 MUL1 GEMV."""
-    from b12x.moe._shared.kernels.w4a16.kernel.execution import _trellis_dense_buffer
-
     if not isinstance(compiled, SmallMGemvCompileResult):
         raise TypeError(
             "run_small_m_gemv requires compiled to be SmallMGemvCompileResult, "
@@ -814,8 +813,8 @@ def run_small_m_gemv(
         raise TypeError(
             f"x dtype {x.dtype} does not match compiled small_m_gemv input dtype {expected_in_dtype}"
         )
-    if not x.is_contiguous() or int(x.data_ptr()) % 8 != 0:
-        raise ValueError("x must be a contiguous, 8-byte-aligned CUDA tensor")
+    if not x.is_contiguous() or int(x.data_ptr()) % 2 != 0:
+        raise ValueError("x must be a contiguous, 2-byte-aligned CUDA tensor")
     m, size_k = (int(v) for v in x.shape)
     size_n = int(weight.out_features)
     if size_k != int(weight.in_features):
@@ -903,7 +902,7 @@ def run_small_m_gemv(
             device=x.device,
         )
         in_dt = BFloat16 if x.dtype == torch.bfloat16 else Float16
-        p_x = make_ptr(in_dt, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=8)
+        p_x = make_ptr(in_dt, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=2)
         p_suh = make_ptr(
             Float16, weight.suh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
         )

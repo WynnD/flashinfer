@@ -437,14 +437,19 @@ class Hadamard128ExpertPreKernel:
         topk_ids: cute.Pointer,
         num_tokens: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
         stream: cuda.CUstream,
     ):
         total_chunks = num_tokens * Int32(self.top_k) * chunks_per_row
         grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(
             self.warps_per_cta
         )
-        self.kernel(inp, out, suh, topk_ids, total_chunks, chunks_per_row).launch(
-            grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
+        self.kernel(
+            inp, out, suh, topk_ids, total_chunks, chunks_per_row, num_experts
+        ).launch(
+            grid=(grid_x, 1, 1),
+            block=(self.warps_per_cta * 32, 1, 1),
+            stream=stream,
         )
 
     @cute.kernel
@@ -456,6 +461,7 @@ class Hadamard128ExpertPreKernel:
         topk_ids: cute.Pointer,
         total_chunks: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
     ):
         cta_x, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -470,7 +476,7 @@ class Hadamard128ExpertPreKernel:
             width_bytes = Int64(chunks_per_row) * Int64(256)
             col_bytes = Int64(chunk_in_row * 128 + lane * 4) * Int64(2)
             out_addr = out + Int64(flat_row) * width_bytes + col_bytes
-            if expert < Int32(0):
+            if expert < Int32(0) or expert >= num_experts:
                 st_global_v2_u32(out_addr, Uint32(0), Uint32(0))
             else:
                 v0, v1, v2, v3 = _load4_f32(
@@ -500,6 +506,7 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
         topk_ids: cute.Pointer,
         num_flat_rows: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
         clamp_scale: Float32,
         inv_clamp_scale: Float32,
         stream: cuda.CUstream,
@@ -516,6 +523,7 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
             topk_ids,
             total_chunks,
             chunks_per_row,
+            num_experts,
             clamp_scale,
             inv_clamp_scale,
         ).launch(
@@ -532,6 +540,7 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
         topk_ids: cute.Pointer,
         total_chunks: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
         clamp_scale: Float32,
         inv_clamp_scale: Float32,
     ):
@@ -547,7 +556,7 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
             width_bytes = Int64(chunks_per_row) * Int64(256)
             col_bytes = Int64(chunk_in_row * 128 + lane * 4) * Int64(2)
             base_bytes = Int64(flat_row) * width_bytes + col_bytes
-            if expert < Int32(0):
+            if expert < Int32(0) or expert >= num_experts:
                 st_global_v2_u32(out + base_bytes, Uint32(0), Uint32(0))
             else:
                 v0, v1, v2, v3 = _load4_f32(inp + base_bytes, False)
@@ -587,6 +596,7 @@ class Hadamard128ExpertSwiGLUBridgeKernel:
         out: Int64,
         num_flat_rows: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
         stream: cuda.CUstream,
     ):
         total_chunks = num_flat_rows * chunks_per_row
@@ -603,6 +613,7 @@ class Hadamard128ExpertSwiGLUBridgeKernel:
             out,
             total_chunks,
             chunks_per_row,
+            num_experts,
         ).launch(
             grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
         )
@@ -619,6 +630,7 @@ class Hadamard128ExpertSwiGLUBridgeKernel:
         out: Int64,
         total_chunks: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
     ):
         cta_x, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -632,7 +644,7 @@ class Hadamard128ExpertSwiGLUBridgeKernel:
             width_bytes = Int64(chunks_per_row) * Int64(256)
             col_bytes = Int64(chunk_in_row * 128 + lane * 4) * Int64(2)
             base_bytes = Int64(flat_row) * width_bytes + col_bytes
-            if expert < Int32(0):
+            if expert < Int32(0) or expert >= num_experts:
                 st_global_v2_u32(out + base_bytes, Uint32(0), Uint32(0))
             else:
                 gv0, gv1, gv2, gv3 = _load4_f32(gate_in + base_bytes, False)
@@ -680,6 +692,7 @@ class Hadamard128ExpertPostReduceKernel:
         topk_weights: cute.Pointer,
         num_tokens: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
         stream: cuda.CUstream,
     ):
         total_chunks = num_tokens * chunks_per_row
@@ -687,7 +700,14 @@ class Hadamard128ExpertPostReduceKernel:
             self.warps_per_cta
         )
         self.kernel(
-            inp, out, w2_svh, topk_ids, topk_weights, total_chunks, chunks_per_row
+            inp,
+            out,
+            w2_svh,
+            topk_ids,
+            topk_weights,
+            total_chunks,
+            chunks_per_row,
+            num_experts,
         ).launch(
             grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
         )
@@ -702,6 +722,7 @@ class Hadamard128ExpertPostReduceKernel:
         topk_weights: cute.Pointer,
         total_chunks: Int32,
         chunks_per_row: Int32,
+        num_experts: Int32,
     ):
         cta_x, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -721,7 +742,7 @@ class Hadamard128ExpertPostReduceKernel:
             for k in cutlass.range_constexpr(self.top_k):
                 flat_row = tok * Int32(self.top_k) + Int32(k)
                 expert = Int32(topk_ids[flat_row])
-                if expert >= Int32(0):
+                if expert >= Int32(0) and expert < num_experts:
                     w_val = Float32(topk_weights[flat_row]) * f
                     v0, v1, v2, v3 = _load4_f32(
                         inp + Int64(flat_row) * width_bytes + col_bytes, False
@@ -759,9 +780,10 @@ def _compile_expert_pre(in_dtype_name: str, top_k: int, device_index: int):
             make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
             Int32(1),
             Int32(1),
+            Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "lib.hadamard_128_expert_pre", 2, (in_dtype_name, top_k)
+                "lib.hadamard_128_expert_pre", 3, (in_dtype_name, top_k)
             ),
         )
 
@@ -781,11 +803,12 @@ def _compile_expert_bridge(device_index: int):
             make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
             Int32(1),
             Int32(1),
+            Int32(1),
             Float32(16.0),
             Float32(1.0 / 16.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "lib.hadamard_128_expert_bridge", 3, ()
+                "lib.hadamard_128_expert_bridge", 4, ()
             ),
         )
 
@@ -807,9 +830,10 @@ def _compile_expert_swiglu_bridge(device_index: int):
             Int64(16),
             Int32(1),
             Int32(1),
+            Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "lib.hadamard_128_expert_swiglu_bridge", 3, ()
+                "lib.hadamard_128_expert_swiglu_bridge", 4, ()
             ),
         )
 
@@ -830,9 +854,10 @@ def _compile_expert_post_reduce(out_dtype_name: str, top_k: int, device_index: i
             make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
             Int32(1),
             Int32(1),
+            Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "lib.hadamard_128_expert_post_reduce", 2, (out_dtype_name, top_k)
+                "lib.hadamard_128_expert_post_reduce", 3, (out_dtype_name, top_k)
             ),
         )
 
@@ -903,6 +928,7 @@ def had_r_128_expert_pre(
                 ),
                 Int32(inp.shape[0]),
                 Int32(inp.shape[1] // 128),
+                Int32(suh.shape[0]),
                 current_cuda_stream(),
             ),
         )
@@ -997,6 +1023,7 @@ def had_r_128_expert_clamped_relu2_bridge(
                 ),
                 Int32(inp.shape[0]),
                 Int32(inp.shape[1] // 128),
+                Int32(w1_svh.shape[0]),
                 Float32(cs),
                 Float32(1.0 / cs),
                 current_cuda_stream(),
@@ -1017,7 +1044,8 @@ def had_r_128_expert_swiglu_bridge(
 
     Inputs are FP16 ``[flat_rows, I]`` gate/up projections, per-expert FP16
     ``[E, I]`` post-gate/up/down scales, flat int32 expert IDs, and an FP16
-    ``[flat_rows, I]`` pre-W2 output. Rows with a negative expert ID are zeroed.
+    ``[flat_rows, I]`` pre-W2 output. Rows with an out-of-range (``< 0`` or
+    ``>= E``) expert ID are zeroed.
     """
     name = "had_r_128_expert_swiglu_bridge"
     _validate_cuda_tensor(gate_in, name=f"{name} gate_in", align_bytes=8)
@@ -1094,6 +1122,7 @@ def had_r_128_expert_swiglu_bridge(
                 Int64(out.data_ptr()),
                 Int32(gate_in.shape[0]),
                 Int32(gate_in.shape[1] // 128),
+                Int32(gate_svh.shape[0]),
                 current_cuda_stream(),
             ),
         )
@@ -1184,6 +1213,7 @@ def had_r_128_expert_post_reduce(
                 ),
                 Int32(out.shape[0]),
                 Int32(out.shape[1] // 128),
+                Int32(w2_svh.shape[0]),
                 current_cuda_stream(),
             ),
         )

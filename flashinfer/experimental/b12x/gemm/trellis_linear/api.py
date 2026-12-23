@@ -105,8 +105,8 @@ def run(
 
 
 def is_supported(device=None) -> bool:
-    """True when the SM120/SM121 Trellis kernel stack is available."""
-    return default_is_supported(device, requires=META.requires)
+    """True on SM80/SM86/SM89 (Ampere/Ada) and SM120/SM121 (Blackwell) with CuTe DSL."""
+    return default_is_supported(device, requires=META.requires, allow_sm8x=True)
 
 
 def clear_caches() -> None:

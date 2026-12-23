@@ -10,6 +10,10 @@ import pytest
 import torch
 
 from b12x.moe._shared.kernels import exl3_small_m_moe as moe_mod
+from b12x.moe._shared.trellis_codebooks import (
+    is_half_bit_trellis,
+    trellis_half_bits,
+)
 
 _MUL1_MULT = np.uint64(0x83DCD12D)
 _MUL1_K_INV = np.array([0x1EEE], dtype=np.uint16).view(np.float16)[0]
@@ -39,19 +43,38 @@ def _mul1_lut_fp16_torch(device: torch.device) -> torch.Tensor:
 
 
 def _reconstruct_mul1_native_matrix(
-    trellis: torch.Tensor, *, codebook_lut: torch.Tensor
+    trellis: torch.Tensor,
+    *,
+    codebook_lut: torch.Tensor,
+    bits: int | float | None = None,
 ) -> torch.Tensor:
-    """Reconstruct ``[K, N]`` FP32 weight matrix from native ``[K/16, N/16, 16*bits]`` i16 tiles."""
+    """Reconstruct ``[K, N]`` FP32 weight matrix from integer or half-bit native i16 tiles."""
     device = trellis.device
     k_tiles, n_tiles, tile_i16 = trellis.shape
-    bits = tile_i16 // 16
-    width = 8 * bits
+    if bits is None:
+        if tile_i16 % 16 == 0:
+            bits = tile_i16 // 16
+        else:
+            bits = (tile_i16 // 8) / 2.0
+    half_bits = trellis_half_bits(bits)
+    assert tile_i16 == 8 * half_bits
+    width = 4 * half_bits
     words = (
         trellis.view(torch.uint16).to(torch.int64).reshape(k_tiles, n_tiles, width, 2)
     )
     tile_u32 = words[..., 0] | (words[..., 1] << 16)
     idx = torch.arange(256, device=device, dtype=torch.int64)
-    end_bit = (idx + 257) * bits
+    if is_half_bit_trellis(bits):
+        ka = int(bits)
+        pair = idx >> 1
+        end_bit = (
+            torch.where(
+                (idx & 1) == 0, pair * half_bits + ka, (pair + 1) * half_bits
+            )
+            + 128 * half_bits
+        )
+    else:
+        end_bit = (idx + 257) * int(bits)
     start_bit = end_bit - 16
     first_word = (start_bit // 32) % width
     last_word = ((end_bit - 1) // 32) % width
@@ -105,13 +128,14 @@ def _reference_exl3_clamped_relu2_moe(
     lut = _mul1_lut_fp16_torch(device)
     w1_cache: dict[int, torch.Tensor] = {}
     w2_cache: dict[int, torch.Tensor] = {}
+    num_experts = int(w1_svh.shape[0])
     out = torch.zeros((tokens, hidden_size), dtype=torch.float32, device=device)
 
     for t in range(tokens):
         x_row = hidden[t : t + 1].float()
         for k in range(top_k):
             e = int(topk_ids[t, k].item())
-            if e < 0:
+            if e < 0 or e >= num_experts:
                 continue
             if e not in w1_cache:
                 w1_cache[e] = _reconstruct_mul1_native_matrix(
@@ -128,6 +152,83 @@ def _reference_exl3_clamped_relu2_moe(
             act = torch.relu(clamped).square().float()
             w2_in = _apply_h128(act * w2_suh[e].float(), h128).to(torch.float16).float()
             y_e = _apply_h128(w2_in @ w2_cache[e], h128) * w2_svh[e].float()
+            out[t] += y_e.squeeze(0) * float(topk_weights[t, k].item())
+    return out.to(out_dtype)
+
+
+def _reference_exl3_swiglu_moe(
+    *,
+    hidden: torch.Tensor,
+    w_gate_suh: torch.Tensor,
+    w_gate_trellis: torch.Tensor,
+    w_gate_svh: torch.Tensor,
+    w_up_suh: torch.Tensor,
+    w_up_trellis: torch.Tensor,
+    w_up_svh: torch.Tensor,
+    w_down_suh: torch.Tensor,
+    w_down_trellis: torch.Tensor,
+    w_down_svh: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_bits: int | float,
+    up_bits: int | float,
+    down_bits: int | float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Independent FP32+BF16-rounded SwiGLU reference for 2-layer EXL3 MUL1 MoE."""
+    device = hidden.device
+    tokens, hidden_size = hidden.shape
+    top_k = topk_ids.shape[1]
+    num_experts = int(w_gate_svh.shape[0])
+    h128 = _hadamard_128_matrix(device)
+    lut = _mul1_lut_fp16_torch(device)
+    w_gate_cache: dict[int, torch.Tensor] = {}
+    w_up_cache: dict[int, torch.Tensor] = {}
+    w_down_cache: dict[int, torch.Tensor] = {}
+    out = torch.zeros((tokens, hidden_size), dtype=torch.float32, device=device)
+
+    for t in range(tokens):
+        x_row = hidden[t : t + 1].float()
+        for k in range(top_k):
+            e = int(topk_ids[t, k].item())
+            if e < 0 or e >= num_experts:
+                continue
+            if e not in w_gate_cache:
+                w_gate_cache[e] = _reconstruct_mul1_native_matrix(
+                    w_gate_trellis[e], codebook_lut=lut, bits=gate_bits
+                )
+                w_up_cache[e] = _reconstruct_mul1_native_matrix(
+                    w_up_trellis[e], codebook_lut=lut, bits=up_bits
+                )
+                w_down_cache[e] = _reconstruct_mul1_native_matrix(
+                    w_down_trellis[e], codebook_lut=lut, bits=down_bits
+                )
+            gate_in = (
+                _apply_h128(x_row * w_gate_suh[e].float(), h128)
+                .to(torch.float16)
+                .float()
+            )
+            gate = (
+                _apply_h128(gate_in @ w_gate_cache[e], h128)
+                * w_gate_svh[e].float()
+            )
+            up_in = (
+                _apply_h128(x_row * w_up_suh[e].float(), h128)
+                .to(torch.float16)
+                .float()
+            )
+            up = _apply_h128(up_in @ w_up_cache[e], h128) * w_up_svh[e].float()
+            act = (
+                (torch.nn.functional.silu(gate) * up)
+                .to(torch.bfloat16)
+                .float()
+            )
+            w2_in = (
+                _apply_h128(act * w_down_suh[e].float(), h128)
+                .to(torch.float16)
+                .float()
+            )
+            y_e = _apply_h128(w2_in @ w_down_cache[e], h128) * w_down_svh[e].float()
             out[t] += y_e.squeeze(0) * float(topk_weights[t, k].item())
     return out.to(out_dtype)
 
@@ -223,6 +324,75 @@ def test_reference_exl3_clamped_relu2_moe_cpu_invariants():
     assert out_active.dtype == torch.bfloat16
     assert torch.isfinite(out_active).all()
     assert float(out_active.float().abs().max().item()) > 0.0
+
+
+def test_reference_exl3_swiglu_moe_cpu_invariants():
+    torch.manual_seed(0x5A17)
+    tokens, hidden_size, inter_size, num_experts, top_k = 2, 128, 128, 2, 2
+    gate_bits, up_bits, down_bits = 1, 1.5, 2
+    hidden = torch.randn((tokens, hidden_size), dtype=torch.bfloat16) * 0.2
+    w_gate_trellis = torch.randint(
+        -32768,
+        32767,
+        (
+            num_experts,
+            hidden_size // 16,
+            inter_size // 16,
+            8 * trellis_half_bits(gate_bits),
+        ),
+        dtype=torch.int16,
+    )
+    w_up_trellis = torch.randint(
+        -32768,
+        32767,
+        (
+            num_experts,
+            hidden_size // 16,
+            inter_size // 16,
+            8 * trellis_half_bits(up_bits),
+        ),
+        dtype=torch.int16,
+    )
+    w_down_trellis = torch.randint(
+        -32768,
+        32767,
+        (
+            num_experts,
+            inter_size // 16,
+            hidden_size // 16,
+            8 * trellis_half_bits(down_bits),
+        ),
+        dtype=torch.int16,
+    )
+    ones_hidden = torch.ones((num_experts, hidden_size), dtype=torch.float16)
+    ones_inter = torch.ones((num_experts, inter_size), dtype=torch.float16)
+    topk_ids = torch.tensor(
+        [[0, num_experts], [-1, num_experts]], dtype=torch.int32
+    )
+    topk_weights = torch.ones((tokens, top_k), dtype=torch.float32)
+    out = _reference_exl3_swiglu_moe(
+        hidden=hidden,
+        w_gate_suh=ones_hidden,
+        w_gate_trellis=w_gate_trellis,
+        w_gate_svh=ones_inter,
+        w_up_suh=ones_hidden,
+        w_up_trellis=w_up_trellis,
+        w_up_svh=ones_inter,
+        w_down_suh=ones_inter,
+        w_down_trellis=w_down_trellis,
+        w_down_svh=ones_hidden,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        gate_bits=gate_bits,
+        up_bits=up_bits,
+        down_bits=down_bits,
+        out_dtype=torch.bfloat16,
+    )
+    assert out.shape == hidden.shape
+    assert out.dtype == torch.bfloat16
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[1], torch.zeros_like(out[1]))
+    assert float(out[0].float().abs().max().item()) > 0.0
 
 
 def test_moe_small_m_kernel_geometry_and_smem_guards():
@@ -480,7 +650,7 @@ def test_run_moe_small_m_validation_and_device_context(monkeypatch):
 
 
 @pytest.mark.skipif(not _sm8x_available(), reason="requires an SM80/SM86/SM89 GPU")
-@pytest.mark.parametrize("bits", (2, 4))
+@pytest.mark.parametrize("bits", (1, 2, 4))
 @pytest.mark.parametrize("inter_size", (256, 512))
 def test_moe_small_m_sm8x_matches_reference_and_replays_cuda_graph(bits, inter_size):
     """Verify 2-kernel small-M MoE matches FP32+BF16-clamped_relu2 reference and replays cleanly on SM8x."""
@@ -526,7 +696,7 @@ def test_moe_small_m_sm8x_matches_reference_and_replays_cuda_graph(bits, inter_s
         + 1.0
     )
     topk_ids = torch.tensor(
-        [[0, 1], [2, -1], [-1, -1]], dtype=torch.int32, device=device
+        [[0, 1], [num_experts, -1], [-1, -1]], dtype=torch.int32, device=device
     )
     topk_weights = torch.tensor(
         [[0.6, 0.4], [0.7, 0.3], [0.5, 0.5]], dtype=torch.float32, device=device
@@ -596,6 +766,7 @@ def test_moe_small_m_sm8x_matches_reference_and_replays_cuda_graph(bits, inter_s
         out_dtype=torch.bfloat16,
     )
     # Token with all negative expert IDs must be exact zero.
+    assert torch.equal(eager[1], torch.zeros_like(eager[1]))
     assert torch.equal(eager[2], torch.zeros_like(eager[2]))
     cos = torch.nn.functional.cosine_similarity(
         eager[:2].float().flatten(), ref[:2].float().flatten(), dim=0
@@ -612,3 +783,180 @@ def test_moe_small_m_sm8x_matches_reference_and_replays_cuda_graph(bits, inter_s
     graph.replay()
     torch.cuda.synchronize(device)
     assert torch.equal(output, eager)
+
+
+@pytest.mark.skipif(not _sm8x_available(), reason="requires an SM80/SM86/SM89 GPU")
+@pytest.mark.parametrize(
+    ("gate_bits", "up_bits", "down_bits"),
+    ((1, 1, 2), (1, 1, 1), (1, 1.5, 2), (2, 2, 2)),
+)
+def test_exl3_small_m_swiglu_moe_sm8x_matches_reference_and_replays_cuda_graph(
+    gate_bits, up_bits, down_bits
+):
+    torch.manual_seed(
+        0x5A21
+        + int(round(gate_bits * 10)) * 7
+        + int(round(up_bits * 10)) * 11
+        + int(round(down_bits * 10)) * 13
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    tokens, hidden_size, inter_size, num_experts, top_k = 3, 256, 256, 4, 2
+    hidden = (
+        torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device) * 0.2
+    )
+    w_gate_trellis = torch.randint(
+        -32768,
+        32767,
+        (
+            num_experts,
+            hidden_size // 16,
+            inter_size // 16,
+            8 * trellis_half_bits(gate_bits),
+        ),
+        dtype=torch.int16,
+        device=device,
+    )
+    w_up_trellis = torch.randint(
+        -32768,
+        32767,
+        (
+            num_experts,
+            hidden_size // 16,
+            inter_size // 16,
+            8 * trellis_half_bits(up_bits),
+        ),
+        dtype=torch.int16,
+        device=device,
+    )
+    w_down_trellis = torch.randint(
+        -32768,
+        32767,
+        (
+            num_experts,
+            inter_size // 16,
+            hidden_size // 16,
+            8 * trellis_half_bits(down_bits),
+        ),
+        dtype=torch.int16,
+        device=device,
+    )
+    w_gate_suh = (
+        torch.randn((num_experts, hidden_size), dtype=torch.float16, device=device)
+        * 0.25
+        + 1.0
+    )
+    w_gate_svh = (
+        torch.randn((num_experts, inter_size), dtype=torch.float16, device=device)
+        * 0.25
+        + 1.0
+    )
+    w_up_suh = (
+        torch.randn((num_experts, hidden_size), dtype=torch.float16, device=device)
+        * 0.25
+        + 1.0
+    )
+    w_up_svh = (
+        torch.randn((num_experts, inter_size), dtype=torch.float16, device=device)
+        * 0.25
+        + 1.0
+    )
+    w_down_suh = (
+        torch.randn((num_experts, inter_size), dtype=torch.float16, device=device)
+        * 0.25
+        + 1.0
+    )
+    w_down_svh = (
+        torch.randn((num_experts, hidden_size), dtype=torch.float16, device=device)
+        * 0.25
+        + 1.0
+    )
+    topk_ids = torch.tensor(
+        [[0, 1], [num_experts, -1], [-1, 2]],
+        dtype=torch.int32,
+        device=device,
+    )
+    topk_weights = torch.tensor(
+        [[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]],
+        dtype=torch.float32,
+        device=device,
+    )
+    w13_compiled, w2_compiled = moe_mod.prepare_exl3_small_m_swiglu_moe(
+        size_k=hidden_size,
+        size_n=inter_size,
+        top_k=top_k,
+        gate_bits=gate_bits,
+        up_bits=up_bits,
+        down_bits=down_bits,
+        in_dtype_name="bfloat16",
+        out_dtype_name="bfloat16",
+        device_ordinal=device.index,
+        warps_k=4,
+        split_k=1,
+    )
+    w2_in = torch.empty(
+        (tokens * top_k, inter_size), dtype=torch.float16, device=device
+    )
+    partials = torch.empty(
+        (tokens * top_k, hidden_size), dtype=torch.float32, device=device
+    )
+    counters = moe_mod.get_moe_small_m_counters(
+        device, partials, tokens * (hidden_size // 128)
+    )
+    output = torch.empty((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+    kwargs = dict(
+        hidden=hidden,
+        w_gate_suh=w_gate_suh,
+        w_gate_trellis=w_gate_trellis,
+        w_gate_svh=w_gate_svh,
+        w_up_suh=w_up_suh,
+        w_up_trellis=w_up_trellis,
+        w_up_svh=w_up_svh,
+        w_down_suh=w_down_suh,
+        w_down_trellis=w_down_trellis,
+        w_down_svh=w_down_svh,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        w2_in=w2_in,
+        partials=partials,
+        counters=counters,
+        output=output,
+        w13_compiled=w13_compiled,
+        w2_compiled=w2_compiled,
+    )
+    eager = moe_mod.run_exl3_small_m_swiglu_moe(**kwargs).clone()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(eager).all()
+    assert torch.equal(eager[1], torch.zeros_like(eager[1]))
+    ref = _reference_exl3_swiglu_moe(
+        hidden=hidden,
+        w_gate_suh=w_gate_suh,
+        w_gate_trellis=w_gate_trellis,
+        w_gate_svh=w_gate_svh,
+        w_up_suh=w_up_suh,
+        w_up_trellis=w_up_trellis,
+        w_up_svh=w_up_svh,
+        w_down_suh=w_down_suh,
+        w_down_trellis=w_down_trellis,
+        w_down_svh=w_down_svh,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        gate_bits=gate_bits,
+        up_bits=up_bits,
+        down_bits=down_bits,
+        out_dtype=torch.bfloat16,
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        eager.float().flatten(), ref.float().flatten(), dim=0
+    )
+    assert float(cos) >= 0.999, f"swiglu bits={gate_bits, up_bits, down_bits} cos={cos}"
+    torch.testing.assert_close(eager, ref, rtol=5e-2, atol=5e-2)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            moe_mod.run_exl3_small_m_swiglu_moe(**kwargs)
+        output.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(output, eager)
+    finally:
+        graph.reset()

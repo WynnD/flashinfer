@@ -246,6 +246,7 @@ class EXL3MoESmallMW1BridgeKernel:
         topk_ids: cute.Pointer,  # [T * top_k] int32
         out_ptr: Int64,  # [T * top_k, N] fp16 (w2_in)
         num_flat_rows: Int32,
+        num_experts: Int32,
         clamp_scale: Float32,
         inv_clamp_scale: Float32,
         stream: cuda.CUstream,
@@ -258,6 +259,7 @@ class EXL3MoESmallMW1BridgeKernel:
             w2_suh_ptr,
             topk_ids,
             out_ptr,
+            num_experts,
             clamp_scale,
             inv_clamp_scale,
         ).launch(
@@ -298,6 +300,7 @@ class EXL3MoESmallMW1BridgeKernel:
         w2_suh_ptr: Int64,
         topk_ids: cute.Pointer,
         out_ptr: Int64,
+        num_experts: Int32,
         clamp_scale: Float32,
         inv_clamp_scale: Float32,
     ):
@@ -317,7 +320,7 @@ class EXL3MoESmallMW1BridgeKernel:
             Int64(flat_row) * Int64(self.size_n) + Int64(col_base)
         ) * Int64(2)
 
-        if expert < Int32(0):
+        if expert < Int32(0) or expert >= num_experts:
             if warp == Int32(0):
                 st_global_v2_u32(out_addr, Uint32(0), Uint32(0))
         else:
@@ -620,6 +623,7 @@ class EXL3MoESmallMSwiGLUW13BridgeKernel:
         topk_ids: cute.Pointer,  # [T * top_k] int32
         out_ptr: Int64,  # [T * top_k, N] fp16 (w2_in)
         num_flat_rows: Int32,
+        num_experts: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -633,6 +637,7 @@ class EXL3MoESmallMSwiGLUW13BridgeKernel:
             w_down_suh_ptr,
             topk_ids,
             out_ptr,
+            num_experts,
         ).launch(
             grid=(num_flat_rows, self.n_blocks, 1),
             block=(self.warps_k * 32, 1, 1),
@@ -696,6 +701,7 @@ class EXL3MoESmallMSwiGLUW13BridgeKernel:
         w_down_suh_ptr: Int64,
         topk_ids: cute.Pointer,
         out_ptr: Int64,
+        num_experts: Int32,
     ):
         flat_row, n_block, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -713,7 +719,7 @@ class EXL3MoESmallMSwiGLUW13BridgeKernel:
             Int64(flat_row) * Int64(self.size_n) + Int64(col_base)
         ) * Int64(2)
 
-        if expert < Int32(0):
+        if expert < Int32(0) or expert >= num_experts:
             if warp == Int32(0):
                 st_global_v2_u32(out_addr, Uint32(0), Uint32(0))
         else:
@@ -1215,6 +1221,7 @@ class EXL3MoESmallMW2ReduceKernel:
         partials_ptr: Int64,  # [T * top_k * split_k, N] float32 (in c_tmp!)
         counters_ptr: Int64,  # [T * n_blocks] uint32 (zero-init, auto-reset)
         num_flat_rows: Int32,
+        num_experts: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -1226,6 +1233,7 @@ class EXL3MoESmallMW2ReduceKernel:
             out_ptr,
             partials_ptr,
             counters_ptr,
+            num_experts,
         ).launch(
             grid=(num_flat_rows, self.n_blocks, self.split_k),
             block=(self.warps_k * 32, 1, 1),
@@ -1265,6 +1273,7 @@ class EXL3MoESmallMW2ReduceKernel:
         out_ptr: Int64,
         partials_ptr: Int64,
         counters_ptr: Int64,
+        num_experts: Int32,
     ):
         flat_row, n_block, sk = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -1294,7 +1303,7 @@ class EXL3MoESmallMW2ReduceKernel:
             Int64(part_row) * Int64(self.size_n) + Int64(col_base)
         ) * Int64(4)
 
-        if expert < Int32(0):
+        if expert < Int32(0) or expert >= num_experts:
             if warp == Int32(0):
                 st_global_v4_f32(
                     part_my_addr, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
@@ -1548,7 +1557,7 @@ def compile_moe_small_m_w1_bridge(
         warps_k=warps_k,
     )
     cache_key = (
-        "moe_small_m_w1_v3",
+        "moe_small_m_w1_v4",
         size_k,
         size_n,
         top_k,
@@ -1569,12 +1578,13 @@ def compile_moe_small_m_w1_bridge(
             make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
             Int64(16),
             Int32(1),
+            Int32(1),
             Float32(16.0),
             Float32(1.0 / 16.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "moe.exl3_small_m_w1_bridge",
-                4,
+                5,
                 (size_k, size_n, top_k, canonical_bits, in_dtype_name, warps_k),
             ),
         )
@@ -1613,7 +1623,7 @@ def compile_moe_small_m_w2_reduce(
         split_k=split_k,
     )
     cache_key = (
-        "moe_small_m_w2_v3",
+        "moe_small_m_w2_v4",
         size_k,
         size_n,
         top_k,
@@ -1636,10 +1646,11 @@ def compile_moe_small_m_w2_reduce(
             Int64(16),
             Int64(16),
             Int32(1),
+            Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "moe.exl3_small_m_w2_reduce",
-                3,
+                4,
                 (
                     size_k,
                     size_n,
@@ -1712,7 +1723,7 @@ def compile_moe_small_m_swiglu_w13_bridge(
         warps_k=warps_k,
     )
     cache_key = (
-        "moe_small_m_swiglu_w13_v1",
+        "moe_small_m_swiglu_w13_v2",
         size_k,
         size_n,
         top_k,
@@ -1737,10 +1748,11 @@ def compile_moe_small_m_swiglu_w13_bridge(
             make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
             Int64(16),
             Int32(1),
+            Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "moe.exl3_small_m_swiglu_w13_bridge",
-                1,
+                2,
                 (
                     size_k,
                     size_n,
@@ -2058,6 +2070,7 @@ def run_moe_small_m(
                 ),
                 Int64(w2_in.data_ptr()),
                 Int32(num_flat),
+                Int32(num_experts),
                 Float32(cs),
                 Float32(1.0 / cs),
                 stream,
@@ -2082,6 +2095,7 @@ def run_moe_small_m(
                 Int64(partials.data_ptr()),
                 Int64(counters.data_ptr()),
                 Int32(num_flat),
+                Int32(num_experts),
                 stream,
             ),
         )
@@ -2347,6 +2361,7 @@ def run_exl3_small_m_swiglu_moe(
                 ),
                 Int64(w2_in.data_ptr()),
                 Int32(num_flat),
+                Int32(num_experts),
                 stream,
             ),
         )
@@ -2369,6 +2384,7 @@ def run_exl3_small_m_swiglu_moe(
                 Int64(partials.data_ptr()),
                 Int64(counters.data_ptr()),
                 Int32(num_flat),
+                Int32(num_experts),
                 stream,
             ),
         )

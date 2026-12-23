@@ -50,11 +50,12 @@ def test_hadamard_compilers_use_registered_program_cache():
         had_mod._compile_hadamard_128,
         had_mod._compile_expert_pre,
         had_mod._compile_expert_bridge,
+        had_mod._compile_expert_swiglu_bridge,
         had_mod._compile_expert_post_reduce,
     ):
         assert hasattr(fn, "cache_clear")
         assert callable(fn.cache_clear)
-    # Program cache snapshot succeeds cleanly with all four registered caches.
+    # Program cache snapshot succeeds cleanly with all five registered caches.
     snap = program_cache_snapshot()
     assert isinstance(snap, dict)
 
@@ -196,6 +197,225 @@ def test_expert_hadamard_wrappers_validate_and_switch_device(monkeypatch):
         had_mod.had_r_128_expert_post_reduce(
             bridge_in, post_out, suh, topk_ids, bad_weights
         )
+
+
+def test_expert_hadamard_wrappers_forward_num_experts_and_swiglu_validates(
+    monkeypatch,
+):
+    dev = torch.device("cuda", 0)
+    pre_in = _FakeCudaTensor(
+        torch.zeros((2, 256), dtype=torch.bfloat16), ptr=0x1000, dev=dev
+    )
+    pre_out = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0x2000, dev=dev
+    )
+    pre_suh = _FakeCudaTensor(
+        torch.ones((8, 256), dtype=torch.float16), ptr=0x3000, dev=dev
+    )
+    topk_ids = _FakeCudaTensor(
+        torch.zeros((2, 2), dtype=torch.int32), ptr=0x4000, dev=dev
+    )
+    bridge_in = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0x5000, dev=dev
+    )
+    bridge_out = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0x6000, dev=dev
+    )
+    bridge_svh = _FakeCudaTensor(
+        torch.ones((8, 256), dtype=torch.float16), ptr=0x7000, dev=dev
+    )
+    bridge_suh = _FakeCudaTensor(
+        torch.ones((8, 256), dtype=torch.float16), ptr=0x8000, dev=dev
+    )
+    gate_in = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0x9000, dev=dev
+    )
+    up_in = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0xA000, dev=dev
+    )
+    gate_svh = _FakeCudaTensor(
+        torch.ones((6, 256), dtype=torch.float16), ptr=0xB000, dev=dev
+    )
+    up_svh = _FakeCudaTensor(
+        torch.ones((6, 256), dtype=torch.float16), ptr=0xC000, dev=dev
+    )
+    down_suh = _FakeCudaTensor(
+        torch.ones((6, 256), dtype=torch.float16), ptr=0xD000, dev=dev
+    )
+    expert_ids = _FakeCudaTensor(
+        torch.zeros((4,), dtype=torch.int32), ptr=0xE000, dev=dev
+    )
+    swiglu_out = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0xF000, dev=dev
+    )
+    post_in = _FakeCudaTensor(
+        torch.zeros((4, 256), dtype=torch.float16), ptr=0x11000, dev=dev
+    )
+    post_out = _FakeCudaTensor(
+        torch.zeros((2, 256), dtype=torch.bfloat16), ptr=0x12000, dev=dev
+    )
+    post_svh = _FakeCudaTensor(
+        torch.ones((10, 256), dtype=torch.float16), ptr=0x13000, dev=dev
+    )
+    topk_weights = _FakeCudaTensor(
+        torch.ones((2, 2), dtype=torch.float32), ptr=0x14000, dev=dev
+    )
+
+    # Invalid swiglu shapes, dtypes, and alignments fail closed before CUDA.
+    with pytest.raises(TypeError, match="requires float16"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            _FakeCudaTensor(
+                torch.zeros((4, 256), dtype=torch.float32), ptr=0x9000, dev=dev
+            ),
+            up_in,
+            gate_svh,
+            up_svh,
+            down_suh,
+            expert_ids,
+            swiglu_out,
+        )
+    with pytest.raises(TypeError, match="expert_ids must be int32"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            gate_in,
+            up_in,
+            gate_svh,
+            up_svh,
+            down_suh,
+            _FakeCudaTensor(torch.zeros((4,), dtype=torch.int64), ptr=0xE000, dev=dev),
+            swiglu_out,
+        )
+    with pytest.raises(ValueError, match="matching 2D"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            gate_in,
+            _FakeCudaTensor(
+                torch.zeros((4, 128), dtype=torch.float16), ptr=0xA000, dev=dev
+            ),
+            gate_svh,
+            up_svh,
+            down_suh,
+            expert_ids,
+            swiglu_out,
+        )
+    with pytest.raises(ValueError, match="matching 2D"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            _FakeCudaTensor(
+                torch.zeros((4, 192), dtype=torch.float16), ptr=0x9000, dev=dev
+            ),
+            _FakeCudaTensor(
+                torch.zeros((4, 192), dtype=torch.float16), ptr=0xA000, dev=dev
+            ),
+            _FakeCudaTensor(
+                torch.ones((6, 192), dtype=torch.float16), ptr=0xB000, dev=dev
+            ),
+            _FakeCudaTensor(
+                torch.ones((6, 192), dtype=torch.float16), ptr=0xC000, dev=dev
+            ),
+            _FakeCudaTensor(
+                torch.ones((6, 192), dtype=torch.float16), ptr=0xD000, dev=dev
+            ),
+            expert_ids,
+            _FakeCudaTensor(
+                torch.zeros((4, 192), dtype=torch.float16), ptr=0xF000, dev=dev
+            ),
+        )
+    with pytest.raises(ValueError, match="gate_svh, up_svh, and down_suh of shape"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            gate_in,
+            up_in,
+            _FakeCudaTensor(
+                torch.ones((5, 256), dtype=torch.float16), ptr=0xB000, dev=dev
+            ),
+            up_svh,
+            down_suh,
+            expert_ids,
+            swiglu_out,
+        )
+    with pytest.raises(ValueError, match="expert_ids numel"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            gate_in,
+            up_in,
+            gate_svh,
+            up_svh,
+            down_suh,
+            _FakeCudaTensor(torch.zeros((3,), dtype=torch.int32), ptr=0xE000, dev=dev),
+            swiglu_out,
+        )
+    with pytest.raises(ValueError, match="gate_in must be 8-byte aligned"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            _FakeCudaTensor(
+                torch.zeros((4, 256), dtype=torch.float16), ptr=0x9002, dev=dev
+            ),
+            up_in,
+            gate_svh,
+            up_svh,
+            down_suh,
+            expert_ids,
+            swiglu_out,
+        )
+    with pytest.raises(ValueError, match="expert_ids must be 4-byte aligned"):
+        had_mod.had_r_128_expert_swiglu_bridge(
+            gate_in,
+            up_in,
+            gate_svh,
+            up_svh,
+            down_suh,
+            _FakeCudaTensor(torch.zeros((4,), dtype=torch.int32), ptr=0xE002, dev=dev),
+            swiglu_out,
+        )
+
+    entered = []
+    launched = []
+
+    @contextmanager
+    def fake_cuda_device(d):
+        entered.append(d)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(had_mod, "current_cuda_stream", lambda: "stream")
+    monkeypatch.setattr(
+        had_mod,
+        "run_compiled",
+        lambda compiled, args: launched.append((compiled, args)),
+    )
+    monkeypatch.setattr(
+        had_mod, "_compile_expert_pre", lambda *args: "pre_compiled"
+    )
+    monkeypatch.setattr(
+        had_mod, "_compile_expert_bridge", lambda *args: "bridge_compiled"
+    )
+    monkeypatch.setattr(
+        had_mod, "_compile_expert_swiglu_bridge", lambda *args: "swiglu_compiled"
+    )
+    monkeypatch.setattr(
+        had_mod, "_compile_expert_post_reduce", lambda *args: "post_compiled"
+    )
+
+    had_mod.had_r_128_expert_pre(pre_in, pre_out, pre_suh, topk_ids)
+    had_mod.had_r_128_expert_clamped_relu2_bridge(
+        bridge_in, bridge_out, bridge_svh, bridge_suh, topk_ids, clamp_scale=8.0
+    )
+    had_mod.had_r_128_expert_swiglu_bridge(
+        gate_in, up_in, gate_svh, up_svh, down_suh, expert_ids, swiglu_out
+    )
+    had_mod.had_r_128_expert_post_reduce(
+        post_in, post_out, post_svh, topk_ids, topk_weights
+    )
+    assert entered == [dev, dev, dev, dev]
+    assert [compiled for compiled, _ in launched] == [
+        "pre_compiled",
+        "bridge_compiled",
+        "swiglu_compiled",
+        "post_compiled",
+    ]
+    pre_args = launched[0][1]
+    bridge_args = launched[1][1]
+    swiglu_args = launched[2][1]
+    post_args = launched[3][1]
+    assert int(pre_args[-2]) == 8 and pre_args[-1] == "stream"
+    assert int(bridge_args[-4]) == 8 and bridge_args[-1] == "stream"
+    assert int(swiglu_args[-2]) == 6 and swiglu_args[-1] == "stream"
+    assert int(post_args[-2]) == 10 and post_args[-1] == "stream"
 
 
 def test_resolve_exl3_hadamard_128_prefers_extension_and_falls_back(monkeypatch):
@@ -347,7 +567,7 @@ def test_had_r_128_expert_pre_cuda_matches_reference(in_dtype):
     x = torch.randn((tokens, width), dtype=in_dtype, device=device)
     suh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
     topk_ids = torch.tensor(
-        [[0, 2], [-1, 3], [1, -1]], dtype=torch.int32, device=device
+        [[0, 2], [num_experts, 3], [1, -1]], dtype=torch.int32, device=device
     )
     out = torch.full(
         (tokens * top_k, width), float("nan"), dtype=torch.float16, device=device
@@ -361,7 +581,7 @@ def test_had_r_128_expert_pre_cuda_matches_reference(in_dtype):
     for t in range(tokens):
         for k in range(top_k):
             e = int(topk_ids[t, k].item())
-            if e >= 0:
+            if 0 <= e < num_experts:
                 row = ((x[t].float() * suh[e].float()).view(-1, 128) @ h).view(width)
                 ref[t * top_k + k] = row.to(torch.float16)
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
@@ -377,7 +597,7 @@ def test_had_r_128_expert_clamped_relu2_bridge_cuda_matches_reference():
     w1_svh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
     w2_suh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
     topk_ids = torch.tensor(
-        [[0, 2], [-1, 3], [1, -1]], dtype=torch.int32, device=device
+        [[0, 2], [num_experts, 3], [1, -1]], dtype=torch.int32, device=device
     )
     out = torch.full(
         (flat_rows, width), float("nan"), dtype=torch.float16, device=device
@@ -393,7 +613,7 @@ def test_had_r_128_expert_clamped_relu2_bridge_cuda_matches_reference():
     ref = torch.zeros((flat_rows, width), dtype=torch.float16, device=device)
     for r in range(flat_rows):
         e = int(flat_ids[r].item())
-        if e >= 0:
+        if 0 <= e < num_experts:
             x = (inp[r].float().view(-1, 128) @ h).view(width) * w1_svh[e].float()
             clamped = (clamp_scale * torch.tanh(x / clamp_scale)).to(torch.bfloat16)
             act = torch.relu(clamped).square().float()
@@ -411,7 +631,7 @@ def test_had_r_128_expert_post_reduce_cuda_matches_reference(out_dtype):
     inp = torch.randn((tokens * top_k, width), dtype=torch.float16, device=device)
     w2_svh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
     topk_ids = torch.tensor(
-        [[0, 2], [-1, 3], [-1, -1]], dtype=torch.int32, device=device
+        [[0, 2], [num_experts, 3], [1, -1]], dtype=torch.int32, device=device
     )
     topk_weights = torch.tensor(
         [[0.7, 0.3], [0.4, 0.6], [0.5, 0.5]], dtype=torch.float32, device=device
@@ -426,7 +646,42 @@ def test_had_r_128_expert_post_reduce_cuda_matches_reference(out_dtype):
     for t in range(tokens):
         for k in range(top_k):
             e = int(topk_ids[t, k].item())
-            if e >= 0:
+            if 0 <= e < num_experts:
                 rot = (inp[t * top_k + k].float().view(-1, 128) @ h).view(width)
                 ref[t] += rot * w2_svh[e].float() * float(topk_weights[t, k].item())
     torch.testing.assert_close(out, ref.to(out_dtype), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_had_r_128_expert_swiglu_bridge_cuda_matches_reference():
+    torch.manual_seed(0x4AD104)
+    device = torch.device("cuda", torch.cuda.current_device())
+    flat_rows, num_experts, width = 6, 4, 256
+    gate_in = torch.randn((flat_rows, width), dtype=torch.float16, device=device) * 0.5
+    up_in = torch.randn((flat_rows, width), dtype=torch.float16, device=device) * 0.5
+    gate_svh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    up_svh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    down_suh = torch.randn((num_experts, width), dtype=torch.float16, device=device)
+    expert_ids = torch.tensor(
+        [0, 2, -1, num_experts, 3, 1], dtype=torch.int32, device=device
+    )
+    out = torch.full(
+        (flat_rows, width), float("nan"), dtype=torch.float16, device=device
+    )
+
+    had_mod.had_r_128_expert_swiglu_bridge(
+        gate_in, up_in, gate_svh, up_svh, down_suh, expert_ids, out
+    )
+    torch.cuda.synchronize(device)
+
+    h = _hadamard_128_matrix(device)
+    ref = torch.zeros((flat_rows, width), dtype=torch.float16, device=device)
+    for r in range(flat_rows):
+        e = int(expert_ids[r].item())
+        if 0 <= e < num_experts:
+            g = (gate_in[r].float().view(-1, 128) @ h).view(width) * gate_svh[e].float()
+            u = (up_in[r].float().view(-1, 128) @ h).view(width) * up_svh[e].float()
+            act = (torch.nn.functional.silu(g) * u).to(torch.bfloat16).float()
+            u2 = act * down_suh[e].float()
+            ref[r] = (u2.view(-1, 128) @ h).view(width).to(torch.float16)
+    torch.testing.assert_close(out, ref, rtol=3e-2, atol=3e-2)

@@ -16,6 +16,7 @@ from b12x.moe._shared.kernels.activations import (
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
 )
+from b12x.moe._shared.trellis_codebooks import is_half_bit_trellis, trellis_half_bits
 from b12x.moe._shared.kernels.w4a16.kernel.execution import (
     _trellis256_dense_launch_geometry,
 )
@@ -152,6 +153,81 @@ def _reconstruct_native(
     return torch.from_numpy(output)
 
 
+def _mul1_lut_fp16(device: torch.device) -> torch.Tensor:
+    states = np.arange(65536, dtype=np.uint32)
+    product = ((states.astype(np.uint64) * _MUL1) & np.uint64(0xFFFFFFFF)).astype(
+        np.uint32
+    )
+    byte_sum = (
+        (product & np.uint32(0xFF))
+        + ((product >> np.uint32(8)) & np.uint32(0xFF))
+        + ((product >> np.uint32(16)) & np.uint32(0xFF))
+        + ((product >> np.uint32(24)) & np.uint32(0xFF))
+    )
+    acc_fp16 = (byte_sum + np.uint32(0x6400)).astype(np.uint16).view(np.float16)
+    inv = np.array([0x1EEE], dtype=np.uint16).view(np.float16)[0]
+    bias = np.array([0xC931], dtype=np.uint16).view(np.float16)[0]
+    exact = acc_fp16.astype(np.float64) * np.float64(inv) + np.float64(bias)
+    return torch.from_numpy(exact.astype(np.float16).copy()).to(device)
+
+
+def _reconstruct_mul1_native_matrix(
+    trellis: torch.Tensor,
+    *,
+    bits: int | float,
+    codebook_lut: torch.Tensor,
+) -> torch.Tensor:
+    """Reconstruct ``[K, N]`` FP32 MUL1 matrix from integer or half-bit i16 tiles."""
+    device = trellis.device
+    k_tiles, n_tiles, tile_i16 = trellis.shape
+    half_bits = trellis_half_bits(bits)
+    assert tile_i16 == 8 * half_bits
+    width = 4 * half_bits
+    words = (
+        trellis.view(torch.uint16).to(torch.int64).reshape(k_tiles, n_tiles, width, 2)
+    )
+    tile_u32 = words[..., 0] | (words[..., 1] << 16)
+    idx = torch.arange(256, device=device, dtype=torch.int64)
+    if is_half_bit_trellis(bits):
+        ka = int(bits)
+        pair = idx >> 1
+        end_bit = (
+            torch.where(
+                (idx & 1) == 0, pair * half_bits + ka, (pair + 1) * half_bits
+            )
+            + 128 * half_bits
+        )
+    else:
+        end_bit = (idx + 257) * int(bits)
+    start_bit = end_bit - 16
+    first_word = (start_bit // 32) % width
+    last_word = ((end_bit - 1) // 32) % width
+    shift = (end_bit - 1) // 32 * 32 + 32 - end_bit
+    merged = (tile_u32[:, :, first_word] << 32) | tile_u32[:, :, last_word]
+    states = (merged >> shift) & 0xFFFF
+    vals = codebook_lut[states].to(torch.float32)
+    lanes = idx // 8
+    j = idx % 8
+    r = lanes % 4
+    n_local = 2 * (lanes // 8) + ((lanes >> 2) & 1) + torch.where(j >= 4, 8, 0)
+    k_offsets = torch.stack((2 * r, 2 * r + 1, 2 * r + 8, 2 * r + 9), dim=-1)
+    k_local = k_offsets[torch.arange(256, device=device), j % 4]
+    blocks = torch.empty((k_tiles, n_tiles, 16, 16), dtype=torch.float32, device=device)
+    blocks[:, :, k_local, n_local] = vals
+    return blocks.permute(0, 2, 1, 3).reshape(k_tiles * 16, n_tiles * 16).contiguous()
+
+
+def _hadamard_128_matrix(device: torch.device) -> torch.Tensor:
+    h = torch.ones((1, 1), dtype=torch.float64)
+    while h.shape[0] < 128:
+        h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)), dim=0)
+    return (h / (128.0**0.5)).to(device=device, dtype=torch.float32)
+
+
+def _apply_h128(x: torch.Tensor, h128: torch.Tensor) -> torch.Tensor:
+    return (x.reshape(-1, x.shape[-1] // 128, 128).float() @ h128).reshape(x.shape)
+
+
 def _reference_mxfp8_rows(source: torch.Tensor) -> torch.Tensor:
     """Reference the UE8M0/K32 E4M3 activation quantizer in logical K order."""
     m, k = source.shape
@@ -232,14 +308,20 @@ def test_prepare_pair_weight_rejects_malformed_descriptor_before_cuda(
 def test_is_supported_uses_standard_sm12x_gate(monkeypatch) -> None:
     seen = {}
 
-    def fake_gate(device, *, requires):
+    def fake_gate(device, *, requires, allow_sm8x=False):
         seen["device"] = device
         seen["requires"] = requires
+        seen["allow_sm8x"] = allow_sm8x
         return True
 
     monkeypatch.setattr(api, "default_is_supported", fake_gate)
     assert trellis_linear.is_supported("cuda:3")
-    assert seen == {"device": "cuda:3", "requires": trellis_linear.META.requires}
+    assert seen == {
+        "device": "cuda:3",
+        "requires": trellis_linear.META.requires,
+        "allow_sm8x": True,
+    }
+    assert trellis_linear.META.archs == ("sm80", "sm86", "sm89", "sm120a", "sm121a")
 
 
 @pytest.mark.parametrize(
@@ -1062,7 +1144,7 @@ def _sm8x_available() -> bool:
 
 
 @pytest.mark.skipif(not _sm8x_available(), reason="requires an SM80/SM86/SM89 GPU")
-@pytest.mark.parametrize("bits", (1.5, 2, 2.5, 3, 3.5, 4, 5, 6))
+@pytest.mark.parametrize("bits", (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6))
 @pytest.mark.parametrize("m", (1, 4, 8))
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
 def test_small_m_gemv_sm8x_matches_cutedsl_and_replays_cuda_graph(
@@ -1130,6 +1212,19 @@ def test_small_m_gemv_sm8x_matches_cutedsl_and_replays_cuda_graph(
         finally:
             graph.reset()
 
+        x_flat = torch.empty(m * in_features + 1, dtype=dtype, device=device)
+        misaligned_x = x_flat[1:].view(m, in_features)
+        misaligned_x.copy_(x)
+        assert misaligned_x.is_contiguous()
+        assert int(misaligned_x.data_ptr()) % 2 == 0
+        assert int(misaligned_x.data_ptr()) % 8 != 0
+        misaligned_out = torch.empty((m, out_features), dtype=dtype, device=device)
+        misaligned_result = trellis_linear.run(
+            misaligned_x, plan=p_fused, output=misaligned_out
+        ).clone()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(misaligned_result, eager, rtol=0, atol=0)
+
     # Reference via cutedsl + builtin had_r_128.
     ref_out = torch.empty((m, out_features), dtype=dtype, device=device)
     gemm_out = torch.empty((m, out_features), dtype=torch.float16, device=device)
@@ -1170,3 +1265,24 @@ def test_small_m_gemv_sm8x_matches_cutedsl_and_replays_cuda_graph(
         eager.float().flatten(), ref.float().flatten(), dim=0
     )
     assert float(cos) >= 0.9995, f"small_m_gemv K{bits} M={m} {dtype} cos={cos}"
+
+    lut = _mul1_lut_fp16(device)
+    mul1_weight = _reconstruct_mul1_native_matrix(
+        trellis, bits=bits, codebook_lut=lut
+    )
+    h128 = _hadamard_128_matrix(device)
+    x_rot = (
+        _apply_h128(x.float() * suh.float().unsqueeze(0), h128)
+        .to(torch.float16)
+        .float()
+    )
+    mul1_ref = (
+        _apply_h128(x_rot @ mul1_weight, h128) * svh.float().unsqueeze(0)
+    ).to(dtype)
+    cos_mul1 = torch.nn.functional.cosine_similarity(
+        eager.float().flatten(), mul1_ref.float().flatten(), dim=0
+    )
+    assert float(cos_mul1) >= 0.9995, (
+        f"small_m_gemv MUL1 K{bits} M={m} {dtype} cos={cos_mul1}"
+    )
+    torch.testing.assert_close(eager, mul1_ref, rtol=5e-2, atol=5e-2)

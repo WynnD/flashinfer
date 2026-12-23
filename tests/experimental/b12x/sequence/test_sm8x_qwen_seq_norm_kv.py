@@ -315,10 +315,15 @@ compile_prefill(
     0,
 )
 
-# 3. PLE embedding: all three quantization modes
+# 3. PLE embedding: all four quantization modes
 ple_cubins = {}
 ple_ptx_has_e4m3 = {}
-for quant_mode in ("bf16", "fp8_e4m3_per_tensor", "nvfp4_group16"):
+for quant_mode in (
+    "bf16",
+    "fp8_e4m3_per_tensor",
+    "nvfp4_group16",
+    "exl3_ngram_4bit",
+):
     ple_query = PleEmbeddingQuery(
         max_tokens=8,
         max_seqs=2,
@@ -423,6 +428,7 @@ def test_offline_compilation_delta_prefill_and_ple_across_archs(
     assert result["cute_o_count"] >= 10, result
     assert result["cute_o_min_bytes"] > 0, result
     assert all(sz > 0 for sz in result["ple_cubins"].values()), result
+    assert result["ple_cubins"]["exl3_ngram_4bit"] > 0, result
     if expect_sw_fp8:
         assert result["ple_ptx_has_e4m3"]["fp8_e4m3_per_tensor"] is False
         assert result["ple_ptx_has_e4m3"]["nvfp4_group16"] is False
@@ -482,8 +488,14 @@ def _run_kda_prefill_parity(device: torch.device) -> None:
     assert_close("kda_prefill.state", final_slots, ref_slots, ratio=0.02)
 
 
-def _run_ple_embedding_parity(device: torch.device, quant_mode: str) -> None:
-    caps = ple_embedding.Caps(
+def _run_ple_embedding_parity(
+    device: torch.device,
+    quant_mode: str,
+    *,
+    table_memory: str = "device",
+    scale_dtype: torch.dtype = torch.bfloat16,
+) -> None:
+    caps_kwargs = dict(
         device=device,
         max_tokens=8,
         max_seqs=2,
@@ -498,8 +510,11 @@ def _run_ple_embedding_parity(device: torch.device, quant_mode: str) -> None:
         tp_rank=0,
         table_alignment=8,
         quant_mode=quant_mode,
-        table_memory="device",
+        table_memory=table_memory,
     )
+    if quant_mode == "exl3_ngram_4bit":
+        caps_kwargs["scale_dtype"] = scale_dtype
+    caps = ple_embedding.Caps(**caps_kwargs)
     geom = ple_embedding.compute_geometry(
         caps,
         prime_sizes=torch.tensor([7, 11, 13, 17], dtype=torch.int64),
@@ -507,6 +522,7 @@ def _run_ple_embedding_parity(device: torch.device, quant_mode: str) -> None:
         multipliers=torch.tensor([11, 13, 17], dtype=torch.int64),
     )
     layout = ple_embedding.storage_layout(caps, geometry=geom)
+    storage = None
     if quant_mode == "bf16":
         weight = (
             torch.randn(layout.weight_shape, device=device)
@@ -532,6 +548,37 @@ def _run_ple_embedding_parity(device: torch.device, quant_mode: str) -> None:
         )
         weight_scale = torch.tensor([0.25], dtype=torch.bfloat16, device=device)
         weight_scale_2 = None
+    elif quant_mode == "exl3_ngram_4bit":
+        storage = layout.allocate_storage()
+        rows, words = layout.weight_shape
+        head_dim = layout.head_dim
+        generator = torch.Generator().manual_seed(0xE13C4)
+        nibbles = torch.randint(
+            0, 16, (rows, head_dim), generator=generator, dtype=torch.int64
+        )
+        shifts = torch.arange(4, dtype=torch.int64) * 4
+        packed = (nibbles.reshape(rows, words - 1, 4) << shifts).sum(dim=-1)
+        weight_cpu = torch.empty((rows, words), dtype=torch.int16)
+        scales_fp16 = (
+            torch.randint(
+                1, 17, (rows,), generator=generator, dtype=torch.int64
+            ).float()
+            / 16.0
+        ).to(torch.float16)
+        weight_cpu[:, 0] = scales_fp16.view(torch.int16)
+        weight_cpu[:, 1:] = (packed - 0x10000 * (packed >= 0x8000)).to(torch.int16)
+        bias_cpu = (
+            torch.randn(
+                layout.weight_scale_shape, generator=generator, dtype=torch.float32
+            )
+            * 0.25
+        ).to(scale_dtype)
+        storage.weight_load_view.copy_(weight_cpu)
+        assert storage.weight_scale_load_view is not None
+        storage.weight_scale_load_view.copy_(bias_cpu)
+        weight = storage.weight
+        weight_scale = storage.weight_scale
+        weight_scale_2 = storage.weight_scale_2
     else:
         raw = torch.randint(
             0, 256, layout.weight_shape, dtype=torch.uint8, device=device
@@ -552,17 +599,23 @@ def _run_ple_embedding_parity(device: torch.device, quant_mode: str) -> None:
         weight_scale = sc
         weight_scale_2 = torch.tensor([0.125], dtype=torch.float32, device=device)
 
+    if quant_mode == "exl3_ngram_4bit":
+        live_tokens = 5
+        query_start_loc = torch.tensor([0, 3, 5], dtype=torch.int32, device=device)
+    else:
+        live_tokens = 8
+        query_start_loc = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
     tensors = {
         "weight": weight,
         "weight_scale": weight_scale,
         "weight_scale_2": weight_scale_2,
         "token_ids": torch.arange(8, dtype=torch.int64, device=device).add_(5),
-        "query_start_loc": torch.tensor([0, 4, 8], dtype=torch.int32, device=device),
+        "query_start_loc": query_start_loc,
         "committed_history": torch.tensor(
             [[127, 127], [3, 9]], dtype=torch.int64, device=device
         ),
         "num_seqs": torch.tensor([2], dtype=torch.int32, device=device),
-        "num_tokens": torch.tensor([8], dtype=torch.int32, device=device),
+        "num_tokens": torch.tensor([live_tokens], dtype=torch.int32, device=device),
         "out": torch.zeros(
             layout.output_shape, dtype=layout.output_dtype, device=device
         ),
@@ -576,37 +629,76 @@ def _run_ple_embedding_parity(device: torch.device, quant_mode: str) -> None:
         binding = state.bind(**tensors, scratch=scratch)
         return PreparedCall(run=lambda: state.run(binding))
 
-    with PreparationSession(device=device, autotune=False, compile_workers=0) as sess:
-        req = plan.request(name=f"ple-{quant_mode}", prepare_call=_prepare_call)
-        with sess.prepare((req,)):
-            state = plan.prepared.state
-            (spec,) = state.layout.scratch_specs()
-            scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
-            binding = state.bind(**tensors, scratch=scratch)
-            got = state.run(binding).clone()
-            torch.cuda.synchronize(device)
-            geom_dev = binding._hash_binding.geometry
-            ref = ple_ref.fused(
-                binding.weight,
-                binding.weight_scale,
-                binding.token_ids,
-                binding.query_start_loc,
-                binding.committed_history,
-                quant_mode=quant_mode,
-                weight_scale_2=binding.weight_scale_2,
-                num_seqs=2,
-                num_tokens=8,
-                eos_token_id=127,
-                multipliers=geom_dev.multipliers,
-                prime_sizes=geom_dev.prime_sizes,
-                table_offsets=geom_dev.table_offsets,
-                heads_per_order=2,
-                shard_start=layout.shard_start,
-                embedding_dim=128,
-                output_dtype=layout.output_dtype,
-            )
+    try:
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=0
+        ) as sess:
+            req = plan.request(name=f"ple-{quant_mode}", prepare_call=_prepare_call)
+            with sess.prepare((req,)):
+                state = plan.prepared.state
+                (spec,) = state.layout.scratch_specs()
+                scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+                binding = state.bind(**tensors, scratch=scratch)
+                got = state.run(binding).clone()
+                torch.cuda.synchronize(device)
+                geom_dev = binding._hash_binding.geometry
+                reference_kwargs = dict(
+                    quant_mode=quant_mode,
+                    weight_scale_2=binding.weight_scale_2,
+                    num_seqs=2,
+                    num_tokens=live_tokens,
+                    eos_token_id=127,
+                    multipliers=geom_dev.multipliers,
+                    prime_sizes=geom_dev.prime_sizes,
+                    table_offsets=geom_dev.table_offsets,
+                    heads_per_order=2,
+                    shard_start=layout.shard_start,
+                    embedding_dim=128,
+                    output_dtype=layout.output_dtype,
+                )
+                ref = ple_ref.fused(
+                    binding.weight,
+                    binding.weight_scale,
+                    binding.token_ids,
+                    binding.query_start_loc,
+                    binding.committed_history,
+                    **reference_kwargs,
+                )
+                torch.testing.assert_close(got.float(), ref.float(), atol=0.0, rtol=0.0)
 
-    torch.testing.assert_close(got.float(), ref.float(), atol=0.0, rtol=0.0)
+                if quant_mode == "exl3_ngram_4bit":
+                    graph = torch.cuda.CUDAGraph()
+                    try:
+                        with sess.capture(), torch.cuda.graph(graph):
+                            captured = state.run(binding)
+                        binding.out.fill_(float("nan"))
+                        graph.replay()
+                        torch.cuda.synchronize(device)
+                        assert captured.data_ptr() == binding.out.data_ptr()
+                        assert torch.equal(captured, got)
+                        binding.token_ids[:live_tokens].copy_(
+                            torch.tensor(
+                                [9, 8, 7, 6, 5], dtype=torch.int64, device=device
+                            )
+                        )
+                        graph.replay()
+                        torch.cuda.synchronize(device)
+                        ref_replayed = ple_ref.fused(
+                            binding.weight,
+                            binding.weight_scale,
+                            binding.token_ids,
+                            binding.query_start_loc,
+                            binding.committed_history,
+                            **reference_kwargs,
+                        )
+                        torch.testing.assert_close(
+                            captured.float(), ref_replayed.float(), atol=0.0, rtol=0.0
+                        )
+                    finally:
+                        graph.reset()
+    finally:
+        if storage is not None:
+            storage.close()
 
 
 @pytest.mark.parametrize("algorithm", ["sequential", "chunk_parallel"])
@@ -622,11 +714,25 @@ def test_sm8x_kda_prefill_parity():
     _run_kda_prefill_parity(device)
 
 
-@pytest.mark.parametrize("quant_mode", ["bf16", "fp8_e4m3_per_tensor", "nvfp4_group16"])
+@pytest.mark.parametrize(
+    "quant_mode", ["bf16", "fp8_e4m3_per_tensor", "nvfp4_group16", "exl3_ngram_4bit"]
+)
 def test_sm8x_ple_embedding_parity(quant_mode):
     device = _require_sm8x()
     assert ple_embedding.is_supported(device) is True
     _run_ple_embedding_parity(device, quant_mode)
+
+
+@pytest.mark.parametrize("scale_dtype", (torch.float16, torch.bfloat16))
+def test_sm8x_ple_embedding_exl3_ngram_mapped_host_parity_and_graph(scale_dtype):
+    device = _require_sm8x()
+    assert ple_embedding.is_supported(device) is True
+    _run_ple_embedding_parity(
+        device,
+        "exl3_ngram_4bit",
+        table_memory="mapped_host",
+        scale_dtype=scale_dtype,
+    )
 
 
 @pytest.mark.parametrize("algorithm", ["sequential", "chunk_parallel"])
@@ -642,8 +748,24 @@ def test_sm12x_non_regression_kda_prefill_parity():
     _run_kda_prefill_parity(device)
 
 
-@pytest.mark.parametrize("quant_mode", ["bf16", "fp8_e4m3_per_tensor", "nvfp4_group16"])
+@pytest.mark.parametrize(
+    "quant_mode", ["bf16", "fp8_e4m3_per_tensor", "nvfp4_group16", "exl3_ngram_4bit"]
+)
 def test_sm12x_non_regression_ple_embedding_parity(quant_mode):
     device = _require_sm12x()
     assert ple_embedding.is_supported(device) is True
     _run_ple_embedding_parity(device, quant_mode)
+
+
+@pytest.mark.parametrize("scale_dtype", (torch.float16, torch.bfloat16))
+def test_sm12x_non_regression_ple_embedding_exl3_ngram_mapped_host_parity_and_graph(
+    scale_dtype,
+):
+    device = _require_sm12x()
+    assert ple_embedding.is_supported(device) is True
+    _run_ple_embedding_parity(
+        device,
+        "exl3_ngram_4bit",
+        table_memory="mapped_host",
+        scale_dtype=scale_dtype,
+    )

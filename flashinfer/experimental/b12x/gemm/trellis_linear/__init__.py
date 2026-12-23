@@ -32,6 +32,7 @@ META = OpMeta(
         "clear_caches",
     ),
     dtypes=("bf16", "fp16"),
+    archs=("sm80", "sm86", "sm89", "sm120a", "sm121a"),
     recipes=(
         "w4a16/trellis_mcg",
         "w4a16/trellis_lut_e4m3",

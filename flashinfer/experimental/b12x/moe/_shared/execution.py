@@ -37,6 +37,7 @@ from .trellis_codebooks import (
     LUT_E4M3 as _TRELLIS_LUT_E4M3,
     PROCEDURAL_NPK as _TRELLIS_PROCEDURAL_NPK,
     is_half_bit_trellis as _is_half_bit_trellis,
+    is_mul1_only_trellis_bits as _is_mul1_only_trellis_bits,
     normalize_trellis_bits as _normalize_trellis_bits,
     validate_codebook_bits as _validate_trellis_codebook_bits,
 )
@@ -398,9 +399,15 @@ class MoEWeightPreparationPlan:
                     f"trellismx declares the procedural NPK codebook; got {codebook!r}"
                 )
             _validate_trellis_codebook_bits(codebook, bits)
-            if _is_half_bit_trellis(bits) and self.quant_modes != frozenset({"w4a16"}):
+            if _is_mul1_only_trellis_bits(bits) and self.quant_modes != frozenset(
+                {"w4a16"}
+            ):
+                rate_kind = (
+                    "half-bit" if _is_half_bit_trellis(bits) else "1-bit"
+                )
                 raise ValueError(
-                    f"half-bit Trellis rate {bits} bpw requires W4A16-only quant_modes, "
+                    f"{rate_kind} Trellis rate {bits} bpw requires W4A16-only "
+                    "quant_modes, "
                     f"got {sorted(self.quant_modes)!r}"
                 )
             if codebook == "mcg" and bits == 2:
@@ -431,9 +438,12 @@ class MoEWeightPreparationPlan:
                 if self.trellis_pair_kinds is None
                 else frozenset(str(kind).upper() for kind in self.trellis_pair_kinds)
             )
-            if _is_half_bit_trellis(bits) and granularity != "uniform":
+            if _is_mul1_only_trellis_bits(bits) and granularity != "uniform":
+                rate_kind = (
+                    "half-bit" if _is_half_bit_trellis(bits) else "1-bit"
+                )
                 raise ValueError(
-                    f"half-bit Trellis rate {bits} bpw requires uniform rate "
+                    f"{rate_kind} Trellis rate {bits} bpw requires uniform rate "
                     f"granularity, got {granularity!r}"
                 )
             if granularity in {"uniform", "per_layer", "per_expert"}:

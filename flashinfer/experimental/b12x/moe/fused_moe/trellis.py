@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 from .._shared.trellis_codebooks import (
     decode_trellis_rate_nibble,
     is_half_bit_trellis,
+    is_mul1_only_trellis_bits,
     normalize_trellis_bits,
     trellis_half_bits,
     trellis_tile_i16,
@@ -318,10 +319,13 @@ def _symmetric_bits(
         )
     if uniform_bits is not None:
         canonical_uniform = normalize_trellis_bits(uniform_bits)
-        if is_half_bit_trellis(canonical_uniform):
+        if is_mul1_only_trellis_bits(canonical_uniform):
+            rate_kind = (
+                "half-bit" if is_half_bit_trellis(canonical_uniform) else "1-bit"
+            )
             if config.codebook is not TrellisCodebook.MUL1:
                 raise ValueError(
-                    f"half-bit fused MoE rate {canonical_uniform} requires mul1, "
+                    f"{rate_kind} fused MoE rate {canonical_uniform} requires mul1, "
                     f"got {config.codebook.value!r}"
                 )
             expected_byte = trellis_uniform_rate_byte(canonical_uniform)
@@ -336,7 +340,9 @@ def _symmetric_bits(
                     f"{config.codebook.value} fused MoE rates must use "
                     f"K{(canonical_uniform,)}; observed {observed}"
                 )
-            return torch.full(low.shape, canonical_uniform, dtype=torch.float64)
+            if is_half_bit_trellis(canonical_uniform):
+                return torch.full(low.shape, canonical_uniform, dtype=torch.float64)
+            return low
         allowed: tuple[int | float, ...] = (canonical_uniform,)
     elif config.codebook is TrellisCodebook.MCG:
         allowed = (3, 4, 5)

@@ -61,6 +61,7 @@ from b12x.moe._shared.trellis_codebooks import (
     encode_trellis_rate_nibble,
     is_canonical_trellis_bits,
     is_half_bit_trellis,
+    is_mul1_only_trellis_bits,
     normalize_trellis_bits,
     trellis_half_bits,
     trellis_planner_weight_bits,
@@ -430,9 +431,9 @@ def test_half_bit_frac_cu_ring_geometry_all_32_lanes_bit_exact(bits: float) -> N
 
 def test_normalize_trellis_bits_and_geometry_helpers() -> None:
     """Verify canonical bitrate normalization, geometry helpers, and strict rejections."""
-    assert TRELLIS256_INTEGER_BITS == (2, 3, 4, 5, 6)
+    assert TRELLIS256_INTEGER_BITS == (1, 2, 3, 4, 5, 6)
     assert TRELLIS256_HALF_BITS == (1.5, 2.5, 3.5)
-    assert TRELLIS256_BITS == (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+    assert TRELLIS256_BITS == (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
 
     for b in TRELLIS256_INTEGER_BITS:
         norm_i = normalize_trellis_bits(b)
@@ -442,6 +443,7 @@ def test_normalize_trellis_bits_and_geometry_helpers() -> None:
         assert is_canonical_trellis_bits(b)
         assert not is_canonical_trellis_bits(float(b))
         assert not is_half_bit_trellis(b)
+        assert is_mul1_only_trellis_bits(b) == (b == 1)
         assert trellis_half_bits(b) == 2 * b
         assert trellis_tile_i16(b) == 16 * b
         assert trellis_tile_u32(b) == 8 * b
@@ -461,6 +463,7 @@ def test_normalize_trellis_bits_and_geometry_helpers() -> None:
         assert type(norm) is float and norm == b
         assert is_canonical_trellis_bits(b)
         assert is_half_bit_trellis(b)
+        assert is_mul1_only_trellis_bits(b) is True
         assert trellis_half_bits(b) == hb
         assert trellis_tile_i16(b) == i16
         assert trellis_tile_u32(b) == u32
@@ -477,7 +480,6 @@ def test_normalize_trellis_bits_and_geometry_helpers() -> None:
         "2.5",
         0,
         0.5,
-        1,
         2.25,
         2.500001,
         4.5,
@@ -673,6 +675,82 @@ def test_half_bit_codebook_and_unsupported_paths_fail_closed() -> None:
         with pytest.raises(ValueError, match="half-bit"):
             TrellisSource(config=mcg_cfg, uniform_bits=bits)
 
+    # Canonical 1-bit MUL1 support follows the same MUL1-only contract.
+    validate_codebook_bits(MUL1, 1)
+    for bad_cb in (MCG, LUT_E4M3, LUT_FP16, PROCEDURAL_NPK):
+        with pytest.raises(ValueError, match="1-bit"):
+            validate_codebook_bits(bad_cb, 1)
+    with pytest.raises(ValueError, match="1-bit"):
+        TrellisSource(config=mcg_cfg, uniform_bits=1)
+    for pair_kind in ("P24", "P33", "P43", "P44", "PDYNAMIC", "P33_P43"):
+        with pytest.raises(ValueError, match="trellis_bits=3"):
+            W4A16GemmKernel(
+                size_m=8,
+                size_n=256,
+                size_k=256,
+                num_experts=1,
+                top_k=1,
+                mul_topk_weights=False,
+                tile_n=256,
+                tile_k=64,
+                moe_block_size=8,
+                max_m_blocks=1,
+                element_dtype="fp16",
+                weight_layout="trellis_t256",
+                scale_format="e4m3_k32",
+                w13_layout="packed",
+                trellis_bits=1,
+                trellis_codebook=MUL1,
+                trellis_pair_kind=pair_kind,
+                trellis_rate_axis="n",
+            )
+        with pytest.raises(ValueError, match="trellis_bits=3"):
+            W4A16FusedMoeKernel(
+                size_m=8,
+                hidden_size=256,
+                intermediate_size=256,
+                num_experts=4,
+                top_k=2,
+                activation="silu",
+                apply_router_weight_on_input=False,
+                zero_fc2_output=True,
+                fc1_tile_n=256,
+                fc1_tile_k=64,
+                fc2_tile_n=256,
+                fc2_tile_k=64,
+                moe_block_size=8,
+                max_m_blocks=2,
+                element_dtype="fp16",
+                weight_layout="trellis_t256",
+                scale_format="e4m3_k32",
+                w13_layout="trellis_t256_proj",
+                trellis_bits=1,
+                trellis_codebook=MUL1,
+                fc1_trellis_pair_kind=pair_kind,
+                fc2_trellis_pair_kind=pair_kind,
+            )
+    with pytest.raises(ValueError):
+        _PreparedW4A8TrellisWeights(
+            w13=dummy,
+            w2=dummy,
+            w13_scale=dummy_f32,
+            w2_scale=dummy_f32,
+            w13_sfb=dummy_f32,
+            w2_sfb=dummy_f32,
+            intermediate_rotations=dummy_f16,
+            gate_suh=dummy_f16,
+            up_suh=dummy_f16,
+            down_svh=dummy_f16,
+            w13_global_scale=dummy_f32,
+            w2_global_scale=dummy_f32,
+            num_experts=1,
+            hidden_size=128,
+            intermediate_size=128,
+            params_dtype=torch.bfloat16,
+            trellis_bits=1,
+            trellis_alphabet="e4m3",
+        )
+
 
 def test_half_bit_tuning_queries_choices_and_workspace_pool_keys() -> None:
     """Verify TrellisQuery, MoeDecodeQuery, TUNING contracts, and workspace-pool keys."""
@@ -718,6 +796,31 @@ def test_half_bit_tuning_queries_choices_and_workspace_pool_keys() -> None:
                 ),
                 sm121,
             )
+    one_bit_q = TrellisQuery(
+        max_rows=16,
+        in_features=512,
+        out_features=512,
+        input_dtype="bfloat16",
+        compute_dtype="float16",
+        output_dtype="bfloat16",
+        codebook=MUL1,
+        bits=1,
+    )
+    TRELLIS_LINEAR_TUNING.validate_query(one_bit_q, sm121)
+    with pytest.raises(ValueError):
+        TRELLIS_LINEAR_TUNING.validate_query(
+            TrellisQuery(
+                max_rows=16,
+                in_features=512,
+                out_features=512,
+                input_dtype="bfloat16",
+                compute_dtype="float16",
+                output_dtype="bfloat16",
+                codebook=MCG,
+                bits=1,
+            ),
+            sm121,
+        )
     for bad_bits in (True, 3.0, 2.25, 4.5, math.nan):
         with pytest.raises(ValueError):
             TRELLIS_LINEAR_TUNING.validate_query(
@@ -766,14 +869,14 @@ def test_half_bit_tuning_queries_choices_and_workspace_pool_keys() -> None:
         trellis_codebook=MUL1,
     )
     encoded_by_bits = {}
-    for bits in (1.5, 2, 2.5, 3, 3.5, 4):
+    for bits in (1, 1.5, 2, 2.5, 3, 3.5, 4):
         q = MoeDecodeQuery(**{**base_moe, "trellis_bits": bits})
         MOE_TUNING.validate_query(q, sm121)
         d = q.to_dict()
         assert d["trellis_bits"] == bits
         assert type(d["trellis_bits"]) is type(bits)
         encoded_by_bits[bits] = d["trellis_bits"]
-    assert len(set(encoded_by_bits.values())) == 6
+    assert len(set(encoded_by_bits.values())) == 7
 
     for bad_override in (
         {"trellis_bits": True},
@@ -782,6 +885,13 @@ def test_half_bit_tuning_queries_choices_and_workspace_pool_keys() -> None:
         {"trellis_bits": 4.5},
         {"trellis_bits": 2.5, "trellis_codebook": MCG},
         {"trellis_bits": 1.5, "trellis_codebook": LUT_E4M3},
+        {"trellis_bits": 1, "trellis_codebook": MCG},
+        {"trellis_bits": 1, "trellis_codebook": LUT_E4M3},
+        {"trellis_bits": 1, "trellis_codebook": None},
+        {"trellis_bits": 1, "quant_mode": "w4a8", "quant_modes": ("w4a8",)},
+        {"trellis_bits": 1, "trellis_rate_granularity": "per_expert"},
+        {"trellis_bits": 1, "intermediate_hadamard": True},
+        {"trellis_bits": 1, "collect_activation_amax": True},
     ):
         with pytest.raises(ValueError):
             MOE_TUNING.validate_query(
@@ -806,9 +916,10 @@ def test_half_bit_tuning_queries_choices_and_workspace_pool_keys() -> None:
         trellis_tile_config=(64, 128, 64, 128),
     )
     pool_keys = [
-        _workspace_pool_key(**common, trellis_bits=b) for b in (1.5, 2, 2.5, 3, 3.5, 4)
+        _workspace_pool_key(**common, trellis_bits=b)
+        for b in (1, 1.5, 2, 2.5, 3, 3.5, 4)
     ]
-    assert len(set(pool_keys)) == 6
+    assert len(set(pool_keys)) == 7
     assert _workspace_pool_key(**common, trellis_bits=3.0) == _workspace_pool_key(
         **common, trellis_bits=3
     )
@@ -1116,14 +1227,16 @@ def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
 
     # #3: rate_code / rate_code_bits / trellis_uniform_rate_byte share one canonical
     # nibble codec and reject aliases (11/13/15) and out-of-range codes (-1, 0x1DD).
-    for alias in (11, 13, 15, 0, 1, 7, True):
+    for alias in (11, 13, 15, 0, 7, True):
         with pytest.raises(ValueError):
             rate_code(alias, alias)
+    assert rate_code(1, 1) == 0x11
+    assert rate_code_bits(0x11) == (1, 1)
     assert rate_code(Fraction(5, 2), Fraction(5, 2)) == trellis_uniform_rate_byte(
         Fraction(5, 2)
     )
     assert rate_code(Fraction(5, 2), Fraction(5, 2)) == 0xDD
-    for bad_code in (-1, 0x1DD, 0x100, True, 0x00, 0x11, 0x88, 0xAA):
+    for bad_code in (-1, 0x1DD, 0x100, True, 0x00, 0x88, 0xAA):
         with pytest.raises(ValueError):
             rate_code_bits(bad_code)  # type: ignore[arg-type]
 
@@ -1176,6 +1289,21 @@ def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
                 MoeDecodeQuery(**{**base_moe, **bad_override}), sm121
             )
 
+    one_bit_base = {**base_moe, "trellis_bits": 1}
+    MOE_TUNING.validate_query(MoeDecodeQuery(**one_bit_base), sm121)
+    for bad_override in (
+        {"trellis_codebook": None},
+        {"trellis_codebook": MCG},
+        {"quant_mode": "w4a8", "quant_modes": ("w4a8",)},
+        {"trellis_rate_granularity": "per_expert"},
+        {"intermediate_hadamard": True},
+        {"trellis_pair_kinds": ("P33",)},
+    ):
+        with pytest.raises(ValueError):
+            MOE_TUNING.validate_query(
+                MoeDecodeQuery(**{**one_bit_base, **bad_override}), sm121
+            )
+
     valid_wp = plan_b12x_fp4_moe_weights(
         num_experts=8,
         hidden_size=512,
@@ -1187,6 +1315,38 @@ def test_half_bit_fail_closed_regressions_across_all_boundaries() -> None:
         trellis_bits=2.5,
         trellis_codebook=MUL1,
     )
+    one_bit_wp = plan_b12x_fp4_moe_weights(
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=1,
+        trellis_codebook=MUL1,
+    )
+    assert one_bit_wp.trellis_bits == 1
+    plan_one_bit_base = dict(
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=256,
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        quant_modes="w4a16",
+        source_format="exl3",
+        trellis_bits=1,
+        trellis_codebook=MUL1,
+    )
+    for bad_override in (
+        {"trellis_codebook": MCG},
+        {"quant_modes": "w4a8"},
+        {"trellis_rate_granularity": "per_expert"},
+        {"intermediate_hadamard": True},
+        {"trellis_pair_kinds": ("P33",)},
+    ):
+        with pytest.raises(ValueError):
+            plan_b12x_fp4_moe_weights(**{**plan_one_bit_base, **bad_override})
     for bad_gran in ("per_layer", "per_expert", "per_expert_pair"):
         with pytest.raises(ValueError, match="uniform"):
             replace(

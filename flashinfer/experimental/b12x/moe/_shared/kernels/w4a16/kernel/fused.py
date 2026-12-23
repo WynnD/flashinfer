@@ -10,6 +10,7 @@ from b12x.moe._shared.trellis_codebooks import (
     LUT_E4M3,
     MUL1,
     is_half_bit_trellis,
+    is_mul1_only_trellis_bits,
     normalize_trellis_bits,
     validate_codebook_bits,
 )
@@ -418,7 +419,9 @@ class W4A16FusedMoeKernel:
         if self.intermediate_hadamard:
             if not self.full_rotation:
                 raise ValueError("intermediate Hadamard requires full rotation")
-            if self.trellis_codebook == MUL1 or is_half_bit_trellis(self.trellis_bits):
+            if self.trellis_codebook == MUL1 or is_mul1_only_trellis_bits(
+                self.trellis_bits
+            ):
                 raise ValueError(
                     "intermediate Hadamard is incompatible with mul1 and half-bit trellis weights"
                 )
