@@ -609,6 +609,7 @@ def test_native_launch_metadata_tracks_capacity_when_packed_program_is_cached(
             max_shared_mem=w4a16_config._DEFAULT_MAX_SHARED_MEM,
             weight_layout="modelopt",
             force_tile_config=(128, 128, 128, 128),
+            target_capability=(12, 0),
         )
         assert launch.size_m == m
         assert launch.compiled is packed_specializations.setdefault(

@@ -137,6 +137,7 @@ class W4A16FusedMoeKernel:
         split_projections: bool = False,
         split_fused_sum: bool = False,
         use_pdl: bool = False,
+        target_capability: tuple[int, int] | None = None,
     ):
         activation = normalize_moe_activation(activation)
         is_gated = validate_activation(activation)
@@ -475,6 +476,7 @@ class W4A16FusedMoeKernel:
             small_m_occupancy=small_m_occupancy,
             csf_inline_scales=csf_inline_scales,
             pdl_producer=self.use_pdl,
+            target_capability=target_capability,
         )
         if (
             _FP32_TOPK_WEIGHTS
@@ -543,6 +545,7 @@ class W4A16FusedMoeKernel:
             csf_inline_scales=csf_inline_scales,
             pdl_producer=self.use_pdl and self.split_fused_sum,
             pdl_consumer=self.use_pdl,
+            target_capability=target_capability,
         )
         if self.split_fused_sum and not (
             self.split_noncoop_tiles

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from b12x._lib.intrinsics.arch import target_compute_capability
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x._lib.quant.block_codec import IQ2_CODECS
 from cutlass.cutlass_dsl import Int32
@@ -132,6 +133,7 @@ def compile_w4a16_fused_moe(
     reserve_sms: int = 0,
     split_fused_sum: bool = False,
     use_pdl: bool = False,
+    target_capability: tuple[int, int] | None = None,
 ) -> W4A16FusedMoeCompileResult:
     effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     scale_format = _normalize_scale_format(scale_format)
@@ -161,6 +163,9 @@ def compile_w4a16_fused_moe(
     )
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     device = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+    target_cap = target_compute_capability(
+        target_capability if target_capability is not None else device
+    )
     activation = normalize_moe_activation(activation)
     is_gated = validate_activation(activation)
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_activation_swiglu_params(
@@ -587,6 +592,7 @@ def compile_w4a16_fused_moe(
         split_projections=split_projections,
         split_fused_sum=split_fused_sum,
         use_pdl=use_pdl,
+        target_capability=target_cap,
     )
     compile_key = ("w4a16_fused_moe", kernel.__cache_key__)
     if split_projections:
@@ -627,6 +633,7 @@ def compile_w4a16_fused_moe(
         weight_layout=weight_layout,
         w13_layout=w13_layout,
         scale_format=scale_format,
+        compute_capability=target_cap,
     ):
         for ids_dtype in (torch.int32, torch.int64):
             direct = _compile_w4a16_small_m_direct(

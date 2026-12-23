@@ -145,7 +145,13 @@ def a4_prefill_supported(
     dtype,
     hidden_size: int,
     intermediate_size: int,
+    device: object = None,
 ) -> bool:
+    if device is not None:
+        from b12x._lib.intrinsics.arch import target_compute_capability
+
+        if target_compute_capability(device)[0] < 12:
+            return False
     dtype_name = str(dtype).removeprefix("torch.")
     return (
         prepared_layout == "packed"

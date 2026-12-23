@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from b12x._lib.intrinsics.arch import target_compute_capability
 from b12x._lib.quant.block_codec import BLOCK_CODECS
 from b12x._lib.utils.device import get_active_sm_count
 from cutlass._mlir.dialects import llvm
@@ -86,6 +87,7 @@ from b12x._lib.intrinsics.trellis import packed_dequant_trellis_to_bfloat2x4
 from b12x._lib.intrinsics.trellis import packed_dequant_trellis_to_half2x4
 from b12x._lib.intrinsics.trellis import q8_0_pair_to_bf16x2
 from b12x._lib.intrinsics.atomics import red_add_global_bf16x2
+from b12x._lib.intrinsics.atomics import red_add_global_f32
 from b12x._lib.intrinsics.atomics import red_add_global_release_i32
 from b12x._lib.intrinsics.atomics import red_add_global_v4_f32
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
@@ -147,13 +149,13 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _reduction_shared_bytes,
     _resident_cta_shared_bytes,
     _scale_group_size,
+    _sw_bfloat2_mul,
     _sw_dequant_native_fp4_word_fp16,
     _sw_fp8x4_e4m3_to_bfloat2x2,
     _sw_fp8x4_e4m3_to_bfloat2x2_lifted_119,
     _sw_fp8x4_e4m3_to_half2x2,
     _w4a16_pipeline_stages,
     _w4a16_small_m_splitk_enabled,
-    _w4a16_target_capability,
 )
 
 
@@ -235,6 +237,7 @@ class W4A16GemmKernel:
         csf_inline_scales: bool = False,
         pdl_producer: bool = False,
         pdl_consumer: bool = False,
+        target_capability: tuple[int, int] | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -519,8 +522,9 @@ class W4A16GemmKernel:
         self.pdl_consumer = bool(pdl_consumer)
         # Read the row-major A4 planes instead of the A16 paired-row planes.
         self.nrv2_rows = self.nrv2 and scale_format == _NRV2_ROWS_SCALE_FORMAT
-        target_cap = _w4a16_target_capability()
+        target_cap = target_compute_capability(target_capability)
         self.target_has_sm120_fp4_cvt = target_cap[0] >= 12
+        self.target_has_sm90_features = target_cap[0] >= 9
         self.target_has_fp8_f16_cvt = target_cap >= (8, 9)
         # Match Ganesh's NRV2 consumer; older toolchains or pre-SM120 targets
         # retain pure bitwise/prmt byte expansion.
@@ -675,6 +679,14 @@ class W4A16GemmKernel:
             raise ValueError("fused_sum_topk must be >= 1")
         if self.fused_sum_fp32 and not self.fused_topk_sum:
             raise ValueError("fused_sum_fp32 requires fused_topk_sum")
+        if (
+            self.fused_topk_sum
+            and not self.fused_sum_fp32
+            and not self.target_has_sm90_features
+        ):
+            raise ValueError(
+                "fused BF16x2 top-k sum reduction requires SM90+ (red.bf16x2)"
+            )
         self.cta_m_blocks = int(_covering_count(moe_block_size, 16))
         self.uses_m_block_8 = moe_block_size == 8
         if torch.cuda.is_available():
@@ -923,6 +935,7 @@ class W4A16GemmKernel:
             self.num_experts if self.csf_block_inline else None,
             self.native_nvfp4_scales,
             self.target_has_sm120_fp4_cvt,
+            self.target_has_sm90_features,
             self.target_has_fp8_f16_cvt,
             self.nrv2_native_bf16_cvt,
             self.nrv1_a16_perm,
@@ -1028,7 +1041,26 @@ class W4A16GemmKernel:
     def _elem2_mul(self, a: Uint32, b: Uint32) -> Uint32:
         if cutlass.const_expr(self.is_fp16):
             return half2_mul(a, b)
-        return bfloat2_mul(a, b)
+        if cutlass.const_expr(self.target_has_sm90_features):
+            return bfloat2_mul(a, b)
+        return _sw_bfloat2_mul(a, b)
+
+    @cute.jit
+    def _red_add_global_f32x4(
+        self,
+        addr: Int64,
+        val0: cutlass.Float32,
+        val1: cutlass.Float32,
+        val2: cutlass.Float32,
+        val3: cutlass.Float32,
+    ):
+        if cutlass.const_expr(self.target_has_sm90_features):
+            red_add_global_v4_f32(addr, val0, val1, val2, val3)
+        else:
+            red_add_global_f32(addr, val0)
+            red_add_global_f32(addr + Int64(4), val1)
+            red_add_global_f32(addr + Int64(8), val2)
+            red_add_global_f32(addr + Int64(12), val3)
 
     @cute.jit
     def _broadcast_f32_to_elem2(self, x: cutlass.Float32) -> Uint32:
@@ -4488,13 +4520,13 @@ class W4A16GemmKernel:
     def _nrv1_pair_hi(self, seed, shift, scale):
         # PRQ1 dual32 high-half LCG wraps in uint32 (nibbles 8..15).
         word = Uint32(1103515245) * seed + Uint32(12345)
-        return bfloat2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
+        return self._elem2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
 
     @cute.jit
     def _nrv2_pair(self, seed, shift, scale):
         # LCG wraps in uint32. Each seed defines eight E2M1 nibbles.
         word = Uint32(1664525) * seed + Uint32(1013904223)
-        return bfloat2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
+        return self._elem2_mul(self._nrv2_e2m1_pair(word >> shift), scale)
 
     @cute.jit
     def _dequant_and_accumulate_nrv2_rows_kpair_m8(
@@ -4673,11 +4705,11 @@ class W4A16GemmKernel:
             frag[0, 6 + jj] = s0
             frag[1, 6 + jj] = s1
         for r in cutlass.range_constexpr(2):
-            frag[r, 0] = bfloat2_mul(
+            frag[r, 0] = self._elem2_mul(
                 self._nrv2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk)),
                 frag[r, 6 + jj],
             )
-            frag[r, 1] = bfloat2_mul(
+            frag[r, 1] = self._elem2_mul(
                 self._nrv2_e2m1_pair(frag[r, 2 + jj] >> Uint32(16 * kk + 8)),
                 frag[r, 6 + jj],
             )
@@ -7282,8 +7314,10 @@ class W4A16GemmKernel:
                             q10, q11 = q10 * scale, q11 * scale
                             q20, q21 = q20 * scale, q21 * scale
                             q30, q31 = q30 * scale, q31 * scale
-                        red_add_global_v4_f32(out_addr, q00, q01, q10, q11)
-                        red_add_global_v4_f32(out_addr + Int64(16), q20, q21, q30, q31)
+                        self._red_add_global_f32x4(out_addr, q00, q01, q10, q11)
+                        self._red_add_global_f32x4(
+                            out_addr + Int64(16), q20, q21, q30, q31
+                        )
                     else:
                         out_idx = Int64(token_idx) * Int64(c_gl_stride) + Int64(
                             col_word
@@ -7364,8 +7398,10 @@ class W4A16GemmKernel:
                             q10, q11 = q10 * scale, q11 * scale
                             q20, q21 = q20 * scale, q21 * scale
                             q30, q31 = q30 * scale, q31 * scale
-                        red_add_global_v4_f32(out_addr, q00, q01, q10, q11)
-                        red_add_global_v4_f32(out_addr + Int64(16), q20, q21, q30, q31)
+                        self._red_add_global_f32x4(out_addr, q00, q01, q10, q11)
+                        self._red_add_global_f32x4(
+                            out_addr + Int64(16), q20, q21, q30, q31
+                        )
                     else:
                         out_idx = Int64(token_idx) * Int64(c_gl_stride) + Int64(
                             col_word

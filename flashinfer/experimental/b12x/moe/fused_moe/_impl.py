@@ -4643,15 +4643,25 @@ def _heuristic_dynamic_route_mode(
     return "direct" if direct else "grouped"
 
 
-def _w4a16_direct_routing_supported(query: MoeDecodeQuery) -> bool:
+def _w4a16_direct_routing_supported(
+    query: MoeDecodeQuery,
+    device: DeviceIdentity | object | None = None,
+) -> bool:
     weight_layout = query.w4a16_weight_layout or _w4a16_weight_layout_for_source(
         query.source_format,
         hidden_size=query.hidden_size,
         intermediate_size=query.intermediate_size,
     )
     if weight_layout in (*BLOCK_CODECS, "nrv1", "nrv2"):
+        from b12x._lib.intrinsics.arch import target_compute_capability
         from b12x.moe._shared.kernels.w4a16.kernel.config import _TC_DECODE_MAX_M
 
+        if (
+            weight_layout in ("nrv1", "nrv2")
+            and device is not None
+            and target_compute_capability(device)[0] < 9
+        ):
+            return False
         capacity_supported = (
             query.activation in {"silu", "relu2"}
             and query.num_tokens <= _TC_DECODE_MAX_M
@@ -4688,6 +4698,7 @@ def _w4a16_direct_routing_supported(query: MoeDecodeQuery) -> bool:
             w13_layout=query.w13_layout,
             scale_format=query.w4a16_scale_format
             or _w4a16_scale_format_for_source(query.source_format),
+            device=device,
         )
     # Planned launches carry the unmapped direct top-k kernel only up to
     # _MAX_DIRECT_TOPK_ROUTE_M rows; the TC-decode variant that would serve
@@ -4705,10 +4716,10 @@ def _heuristic_w4a16_route_mode(
             "direct"
             if query.num_tokens == 1
             and query.w4a16_block_size_m in (None, 8)
-            and _w4a16_direct_routing_supported(query)
+            and _w4a16_direct_routing_supported(query, device=device)
             else "packed"
         )
-    if not _w4a16_direct_routing_supported(query):
+    if not _w4a16_direct_routing_supported(query, device=device):
         return "packed"
     layout = query.w4a16_weight_layout or _w4a16_weight_layout_for_source(
         query.source_format,
@@ -6199,6 +6210,7 @@ def _plan_core_workspace(
                 w13_layout=w13_layout,
                 scale_format=scale_format,
                 expert_map=None,
+                device=device,
             )
         ):
             fc2_n_chunks = ((int(n) // 2) + 127) // 128
@@ -6252,6 +6264,7 @@ def _plan_core_workspace(
                 dtype=dtype,
                 hidden_size=int(k),
                 intermediate_size=int(n),
+                device=device,
             ):
                 a4_cache2_nbytes = a4_prefill_scratch_bytes(
                     tokens=token_capacity,
@@ -13515,11 +13528,18 @@ def _prewarm_w4a16_planned_launches(
         mapped_direct_launches: dict[int, object] = {}
         direct_topk_launches: dict[int, object] = {}
         tc_decode_launches: dict[int, object] = {}
+        from b12x._lib.intrinsics.arch import target_compute_capability
+
+        tc_decode_sm_ok = (
+            weight_layout in BLOCK_CODECS
+            or target_compute_capability(workspace.device)[0] >= 9
+        )
         # TC-decode is a packed-layout small-M decode path; always build its
         # fused-sum launch variant for the supported decode sizes so the binding
         # can dispatch to it instead of the general fused launch.
         build_tc_decode = bool(
             not collect_activation_amax
+            and tc_decode_sm_ok
             and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
@@ -13747,6 +13767,7 @@ def _prewarm_w4a16_planned_launches(
                     )
         mapped_tc_decode = bool(
             not full_rotation
+            and tc_decode_sm_ok
             and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)

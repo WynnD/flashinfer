@@ -852,6 +852,7 @@ def _prepare_weights(
                 dtype=plan.activation.io_dtype,
                 hidden_size=plan.geometry.hidden_size,
                 intermediate_size=plan.geometry.intermediate_size,
+                device=weights.w13.device if weights.w13.is_cuda else None,
             )
             and input_scale is not None
             and intermediate_scale is not None

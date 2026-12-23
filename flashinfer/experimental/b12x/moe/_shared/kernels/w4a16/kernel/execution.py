@@ -22,6 +22,7 @@ from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
 from b12x.moe._shared.kernels.w4a16.host import packed_gemm_scratch_elements
 from b12x.moe._shared.kernels.w4a16.host import plan_w4a16_buffers
+from b12x._lib.intrinsics.arch import target_compute_capability
 from b12x.moe._shared.kernels.w4a16.host import prefill_fused_sum_eligible
 from b12x.moe._shared.kernels.w4a16.host import prefill_fused_sum_enabled
 from b12x.moe._shared.kernels.w4a16.host import select_route_block_size_m
@@ -968,6 +969,7 @@ def run_w4a16_moe(
             w13_layout=w13_layout,
             scale_format=scale_format,
             expert_map=expert_map,
+            device=a_input.device,
         )
     ):
         if topk_ids.dtype not in (torch.int32, torch.int64):
@@ -1094,6 +1096,10 @@ def run_w4a16_moe(
         (not collect_activation_amax)
         and route_mode != "packed"
         and (fused_launch is None or preplanned_tc_decode)
+        and (
+            target_compute_capability(a_input.device)[0] >= 9
+            or weight_layout in _COMPACT_BLOCK_LAYOUTS
+        )
         and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0", "nrv1", "nrv2"}
         and (
             is_gated

@@ -1408,6 +1408,35 @@ def _configure_offline_compile_target(
     _DEVICE_ARCH_KEYS[device_ordinal] = target
 
 
+def offline_compile_target_capability(
+    device_ordinal: int | None = None,
+) -> tuple[bool, tuple[int, int] | None]:
+    """Return ``(offline_active, capability)`` for an active offline compile target.
+
+    When an offline compile target is active, returns ``(True, (major, minor))``
+    if the target architecture entry is present, or ``(True, None)`` if the
+    entry is missing (for example after ``clear_compile_cache()``), so callers
+    fail closed instead of probing live CUDA devices.
+    """
+    offline_ordinal = _OFFLINE_COMPILE_DEVICE_ORDINAL
+    if offline_ordinal is None:
+        return (False, None)
+    target_ordinal = (
+        int(offline_ordinal) if device_ordinal is None else int(device_ordinal)
+    )
+    arch_key = _DEVICE_ARCH_KEYS.get(target_ordinal)
+    if arch_key is None and target_ordinal != int(offline_ordinal):
+        arch_key = _DEVICE_ARCH_KEYS.get(int(offline_ordinal))
+    if (
+        arch_key is not None
+        and len(arch_key) >= 2
+        and isinstance(arch_key[1], tuple)
+        and len(arch_key[1]) == 2
+    ):
+        return (True, (int(arch_key[1][0]), int(arch_key[1][1])))
+    return (True, None)
+
+
 def _physical_sm_count_for_ordinal(
     device_ordinal: int,
     dev_mod: Any,

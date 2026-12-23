@@ -1806,6 +1806,11 @@ def compile_mixed_trellis(
         raise ValueError("mixed Trellis route_num_experts must be positive")
     grouped_m8_fc2 = int(moe_block_size) in (32, 64)
 
+    device = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+    from b12x._lib.intrinsics.arch import target_compute_capability
+
+    target_cap = target_compute_capability(device)
+
     def make_kernel(num_experts: int, bits: int) -> W4A16FusedMoeKernel:
         return W4A16FusedMoeKernel(
             size_m=size_m,
@@ -1836,6 +1841,7 @@ def compile_mixed_trellis(
             broadcast_suh=broadcast_suh,
             schedule_whole_tiles=True,
             small_m_occupancy=1,
+            target_capability=target_cap,
         )
 
     tier0_bits = int(
@@ -2088,6 +2094,10 @@ def compile_mixed_trellis3(
     if route_num_experts <= 0:
         raise ValueError("mixed Trellis route_num_experts must be positive")
     grouped_m8_fc2 = int(moe_block_size) in (32, 64)
+    device = int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+    from b12x._lib.intrinsics.arch import target_compute_capability
+
+    target_cap = target_compute_capability(device)
 
     def make_kernel(num_experts: int, trellis_bits: int) -> W4A16FusedMoeKernel:
         return W4A16FusedMoeKernel(
@@ -2119,6 +2129,7 @@ def compile_mixed_trellis3(
             broadcast_suh=broadcast_suh,
             schedule_whole_tiles=True,
             small_m_occupancy=1,
+            target_capability=target_cap,
         )
 
     kernel = W4A16MixedTrellis3Kernel(

@@ -58,6 +58,8 @@ def _small_m_direct_supported(
     w13_layout: str,
     scale_format: str = "e4m3_k16",
     expert_map: torch.Tensor | None = None,
+    device: object = None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> bool:
     if os.environ.get("B12X_W4A16_SMALL_M_DIRECT", "1") == "0":
         return False
@@ -86,6 +88,8 @@ def _small_m_direct_supported(
             topk=topk,
             num_experts=num_experts,
             scale_format=scale_format,
+            compute_capability=compute_capability,
+            device=device,
         )
     )
 

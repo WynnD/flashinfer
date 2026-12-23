@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
+from b12x._lib.intrinsics.arch import target_compute_capability
 from b12x.moe._shared.kernels.micro.kernel import MoEMicroKernelBackend
-from b12x.moe._shared.kernels.w4a16.kernel.config import (
-    _W4A16_SMALL_M_DIRECT_MAX_M,
-    _w4a16_target_capability,
-)
+from b12x.moe._shared.kernels.w4a16.kernel.config import _W4A16_SMALL_M_DIRECT_MAX_M
 
 
 class MoEMicroKernelW4A16SmallMDirect(MoEMicroKernelBackend):
@@ -24,8 +22,13 @@ class MoEMicroKernelW4A16SmallMDirect(MoEMicroKernelBackend):
         topk: int,
         num_experts: int,
         scale_format: str = "e4m3_k16",
+        compute_capability: tuple[int, int] | None = None,
+        device: object = None,
     ) -> bool:
-        if _w4a16_target_capability()[0] < 12:
+        target_cap = target_compute_capability(
+            compute_capability if compute_capability is not None else device
+        )
+        if target_cap[0] < 12:
             return False
         # E8M0 reads the shared packed scale grid. Both block axes must be /32.
         # The FC2 chunking (256 intermediate values per chunk, fc2_n_chunks)

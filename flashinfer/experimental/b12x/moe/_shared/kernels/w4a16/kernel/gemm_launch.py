@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from b12x._lib.intrinsics.arch import target_compute_capability
 from cutlass.cutlass_dsl import Int32
 from b12x._lib.compiler import KernelCompileSpec
 from b12x.moe._shared.trellis_codebooks import (
@@ -65,6 +66,7 @@ def compile_w4a16_gemm(
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
+    target_capability: tuple[int, int] | None = None,
 ) -> W4A16GemmCompileResult:
     if weight_layout == "trellis_t256":
         trellis_bits = normalize_trellis_bits(trellis_bits)
@@ -78,6 +80,9 @@ def compile_w4a16_gemm(
         device = int(torch.cuda.current_device())
     else:
         device = None
+    target_cap = target_compute_capability(
+        target_capability if target_capability is not None else device
+    )
     kernel = W4A16GemmKernel(
         size_m=size_m,
         size_n=size_n,
@@ -100,6 +105,7 @@ def compile_w4a16_gemm(
         dense_route_fast_path=bool(dense_route_fast_path),
         schedule_whole_tiles=weight_layout == "trellis_t256",
         small_m_occupancy=1 if weight_layout == "trellis_t256" else None,
+        target_capability=target_cap,
     )
     compile_key = ("w4a16_gemm", kernel.__cache_key__)
     cache_key = (device, compile_key)

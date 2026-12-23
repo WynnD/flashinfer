@@ -342,22 +342,38 @@ def _pack_modelopt_words(
     )
 
 
-def _w4a16_target_capability() -> tuple[int, int]:
-    """Return the active or offline-configured CUDA compute capability."""
-    from b12x._lib import compiler as _compiler
-
-    offline_ordinal = _compiler._OFFLINE_COMPILE_DEVICE_ORDINAL
-    if offline_ordinal is not None:
-        arch_key = _compiler._DEVICE_ARCH_KEYS.get(offline_ordinal)
-        if arch_key is not None:
-            return (int(arch_key[1][0]), int(arch_key[1][1]))
-    if torch.cuda.is_available():
-        try:
-            major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
-            return (int(major), int(minor))
-        except AttributeError:
-            return (12, 0)
-    return (12, 0)
+@dsl_user_op
+def _sw_bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Exact SM80+ BF16x2 multiply via FP32 for targets without ``mul.bf16x2``."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .b32 a_lo, a_hi, b_lo, b_hi;
+                .reg .f32 fa0, fa1, fb0, fb1, r0, r1;
+                shl.b32 a_lo, $1, 16;
+                and.b32 a_hi, $1, 0xFFFF0000;
+                shl.b32 b_lo, $2, 16;
+                and.b32 b_hi, $2, 0xFFFF0000;
+                mov.b32 fa0, a_lo;
+                mov.b32 fa1, a_hi;
+                mov.b32 fb0, b_lo;
+                mov.b32 fb1, b_hi;
+                mul.rn.f32 r0, fa0, fb0;
+                mul.rn.f32 r1, fa1, fb1;
+                cvt.rn.bf16x2.f32 $0, r1, r0;
+            }
+            """,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 def _e4m3_byte_ptx(
@@ -371,7 +387,11 @@ def _e4m3_byte_ptx(
     subn_hi_a: int,
     subn_hi_b: int,
 ) -> str:
-    """Emit exact SM80+ PTX converting one E4M3FN byte in bits[7:0] to BF16/FP16."""
+    """Emit exact SM80+ PTX converting one finite E4M3FN byte in bits[7:0] to BF16/FP16.
+
+    Precondition: input bytes are finite E4M3FN encodings (all 254 finite codes,
+    excluding NaN encodings ``0x7F`` and ``0xFF``).
+    """
     subn_block = (
         f"prmt.b32 low, 0x{subn_lo_a:08x}, 0x{subn_lo_b:08x}, sel;\n"
         "and.b32 low, low, 0xff;\n"

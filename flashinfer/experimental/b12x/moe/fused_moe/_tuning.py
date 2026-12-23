@@ -1545,7 +1545,7 @@ def _validate_relu2_direct_scope(query, config):
 def validate_moe_decode_config(
     query: MoeDecodeQuery,
     config: MoeDecodeConfig,
-    _device: DeviceIdentity | None,
+    device: DeviceIdentity | None,
 ) -> None:
     """Reject a decode config the query's recipe cannot execute."""
     if (query.output_layout == "routes" or query.split_fc1_scales) and (
@@ -1602,7 +1602,7 @@ def validate_moe_decode_config(
         if config.w4a16_route_mode == "direct":
             from ._impl import _w4a16_direct_routing_supported
 
-            if not _w4a16_direct_routing_supported(query):
+            if not _w4a16_direct_routing_supported(query, device=device):
                 raise ValueError("NRV1 direct routing is unsupported for this query")
     if query.source_format == "nrv2":
         if (
@@ -1618,7 +1618,7 @@ def validate_moe_decode_config(
         if config.w4a16_route_mode == "direct":
             from ._impl import _w4a16_direct_routing_supported
 
-            if not _w4a16_direct_routing_supported(query):
+            if not _w4a16_direct_routing_supported(query, device=device):
                 raise ValueError("NRV2 direct routing is unsupported for this query")
     if query.source_format in BLOCK_CODECS:
         if query.quant_mode != "w4a16" or query.io_dtype != "bfloat16":
@@ -1634,7 +1634,7 @@ def validate_moe_decode_config(
         if config.w4a16_route_mode == "direct":
             from ._impl import _w4a16_direct_routing_supported
 
-            if not _w4a16_direct_routing_supported(query):
+            if not _w4a16_direct_routing_supported(query, device=device):
                 raise ValueError(
                     "IQ2_XS direct routing requires nondeterministic SiLU or ReLU² capacity <= 8, "
                     "without activation amax or input router weights"
@@ -1732,7 +1732,7 @@ def validate_moe_decode_config(
         raise ValueError(
             "packed_m32 requires repacked non-N64 W4A8 MX grouped dynamic tile_m=32"
         )
-    if config.split_phase_pdl and not _split_phase_pdl_eligible(query, config, _device):
+    if config.split_phase_pdl and not _split_phase_pdl_eligible(query, config, device):
         raise ValueError(
             "split_phase_pdl requires SM120+ prequantized triton-planned W4A8 MX "
             "split-materialized M128 or packed M32 execution"
@@ -1804,7 +1804,7 @@ def validate_moe_decode_config(
         config.backend == "micro"
         and config.route_planner == "internal"
         and config.max_active_clusters is None
-        and _nvfp4_decode_tc_query_supported(query, _device)
+        and _nvfp4_decode_tc_query_supported(query, device)
     ):
         raise ValueError(
             "nvfp4_decode_tc requires SM120+ NVFP4 micro execution with a supported activation"
@@ -1889,7 +1889,7 @@ def validate_moe_decode_config(
         if config.w4a16_route_mode == "direct":
             from ._impl import _w4a16_direct_routing_supported
 
-            if not _w4a16_direct_routing_supported(query):
+            if not _w4a16_direct_routing_supported(query, device=device):
                 raise ValueError(
                     "W4A16 direct routing does not support this concrete query"
                 )
@@ -1956,8 +1956,8 @@ def validate_moe_decode_config(
     if config.max_active_clusters is not None:
         if (
             config.route_planner == "triton"
-            and _device is not None
-            and config.max_active_clusters > _device.sm_count
+            and device is not None
+            and config.max_active_clusters > device.sm_count
         ):
             raise ValueError("NVFP4 grid exceeds the resident SM count")
         repacked_decode = (
@@ -1978,16 +1978,16 @@ def validate_moe_decode_config(
             )
         if (
             _compact_w4a8_query(query)
-            and _device is not None
-            and config.max_active_clusters > _device.sm_count
+            and device is not None
+            and config.max_active_clusters > device.sm_count
         ):
             raise ValueError(
                 "max_active_clusters must not exceed the resident SM count"
             )
         if (
             repacked_decode
-            and _device is not None
-            and config.max_active_clusters > 2 * _device.sm_count
+            and device is not None
+            and config.max_active_clusters > 2 * device.sm_count
         ):
             raise ValueError(
                 "max_active_clusters exceeds the two-CTA-per-SM resident grid"

@@ -800,6 +800,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 apply_router_weight_on_input=caps.apply_router_weight_on_input,
                 element_dtype=element_dtype,
                 weight_layout=weight_layout,
+                device=core.device,
             )
         ):
             split = caps.decode_config.w4a16_direct_schedule == "split"
@@ -928,8 +929,12 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         )
         direct = direct_mapped = None
         if weight_layout in (*BLOCK_CODECS, "nrv1", "nrv2"):
+            tc_decode_supported = (
+                weight_layout in BLOCK_CODECS or get_sm_version(core.device) >= 90
+            )
             if (
-                caps.decode_config.w4a16_route_mode != "packed"
+                tc_decode_supported
+                and caps.decode_config.w4a16_route_mode != "packed"
                 and tokens <= 8
                 and core.activation in {"silu", "relu2"}
                 and not caps.deterministic_output
@@ -1060,6 +1065,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 dtype=core.dtype,
                 hidden_size=core.k,
                 intermediate_size=core.n,
+                device=core.device,
             )
         ):
             a4_args = dict(
