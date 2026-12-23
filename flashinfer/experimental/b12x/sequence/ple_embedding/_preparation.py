@@ -166,7 +166,7 @@ def compile_embedding(
             (*pointers[:3], ids, num_tokens, pointers[3]),
         )
     lookup_grid = (
-        (query.max_tokens, query.head_count)
+        (query.max_tokens, query.head_count, 1)
         if query.quant_mode == "exl3_ngram_4bit"
         else (query.max_tokens, query.head_count, (query.head_dim + 127) // 128)
     )
@@ -402,7 +402,7 @@ def make_plan(
             lookup,
             _lookup_constants(query, software_fp8=sw_fp8),
             (
-                (query.head_count,)
+                (query.head_count, 1)
                 if query.quant_mode == "exl3_ngram_4bit"
                 else (query.head_count, (query.head_dim + 127) // 128)
             ),
