@@ -717,11 +717,10 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
                     f"{rate_kind} MoE trellis_bits={query.trellis_bits} is "
                     "incompatible with collect_activation_amax"
                 )
-        if isinstance(query.trellis_codebook, str) and query.trellis_codebook in (
-            *CODEBOOKS,
-            PROCEDURAL_NPK,
-        ):
-            validate_codebook_bits(query.trellis_codebook, query.trellis_bits)
+        if isinstance(query.trellis_codebook, str):
+            norm_cb = query.trellis_codebook.lower()
+            if norm_cb in (*CODEBOOKS, PROCEDURAL_NPK):
+                validate_codebook_bits(norm_cb, query.trellis_bits)
     if query.trellis_tile_config is not None and (
         not isinstance(query.trellis_tile_config, tuple)
         or len(query.trellis_tile_config) != 4

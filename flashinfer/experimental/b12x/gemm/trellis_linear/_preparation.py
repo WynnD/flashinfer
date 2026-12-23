@@ -22,6 +22,7 @@ from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ._tuning import TUNING, TrellisConfig, TrellisQuery
 
 _INTERNAL_C_TMPS = weakref.WeakValueDictionary()
+_INTERNAL_SMALL_M_COUNTERS = weakref.WeakValueDictionary()
 
 
 def _dtype_name(dtype: torch.dtype) -> str:
@@ -68,7 +69,11 @@ def query_from_weight(
         rate_axis=rate_axis,
         output_mode=output_mode,
         c_tmp_mode=c_tmp_mode,
-        transform_mode="supplied" if hadamard_128 is not None else "extension",
+        transform_mode=(
+            "supplied"
+            if hadamard_128 is not None
+            else _default_transform_mode()
+        ),
         gemm_output_provided=gemm_output_provided,
         input_f16_provided=input_f16_provided,
         rotated_f16_provided=rotated_f16_provided,
@@ -96,6 +101,10 @@ def _uses_builtin_hadamard(hadamard_128) -> bool:
         and getattr(resolved, "__module__", None) == "b12x._lib.hadamard"
         and getattr(resolved, "__name__", None) == "had_r_128"
     )
+
+
+def _default_transform_mode() -> str:
+    return "builtin" if _uses_builtin_hadamard(None) else "extension"
 
 
 @program_cache(scope="preparation")
@@ -244,6 +253,7 @@ class _TrellisExecutionState:
     small_m_kernel: object | None = None
     small_m_partials: torch.Tensor | None = None
     small_m_counters: torch.Tensor | None = None
+    small_m_weight_validated: bool = False
     hadamard_programs: tuple[object, ...] = ()
 
     @property
@@ -300,6 +310,7 @@ class _TrellisExecutionState:
                 partials=self.small_m_partials,
                 counters=self.small_m_counters,
                 output=output,
+                _weight_validated=self.small_m_weight_validated,
             )
         return run_trellis256_dense(
             x,
@@ -343,11 +354,14 @@ def plan(
         )
         if not callable(supplied):
             raise TypeError("hadamard_128 must be callable or expose had_r_128")
-    if query.transform_mode != (
-        "supplied" if hadamard_128 is not None else "extension"
-    ):
+    if hadamard_128 is not None:
+        if query.transform_mode != "supplied":
+            raise ValueError(
+                "Trellis transform metadata differs from the supplied transform"
+            )
+    elif query.transform_mode not in ("extension", "builtin"):
         raise ValueError(
-            "Trellis transform metadata differs from the supplied transform"
+            "Trellis transform metadata requires a supplied transform"
         )
     if query.c_tmp_mode != ("provided" if c_tmp is not None else "internal"):
         raise ValueError("Trellis c_tmp metadata differs from the supplied workspace")
@@ -371,8 +385,10 @@ def plan(
         raise ValueError("Trellis declaration metadata differs from prepared weight")
 
     def compile_jobs(config, device):
-        include_builtin_hadamard = (
-            config.backend != "small_m_gemv" and _uses_builtin_hadamard(hadamard_128)
+        include_builtin_hadamard = config.backend != "small_m_gemv" and (
+            query.transform_mode == "builtin"
+            if hadamard_128 is None
+            else _uses_builtin_hadamard(hadamard_128)
         )
         return (
             CompileJob.create(
@@ -416,32 +432,20 @@ def plan(
             )
             persistent.append(PersistentMemory(owner, elements * 4, resident_nbytes))
         if config.backend == "small_m_gemv":
-            from b12x._lib.device_constants import lookup_device_constant
-            from ._small_m_gemv import (
-                _SMALL_M_COUNTERS_CONSTANT,
-                small_m_counters_bucket,
+            n_blocks = query.out_features // 128
+            counter_owner = (
+                "gemm.trellis_linear.small_m_counters",
+                current_plan(),
+                device.ordinal,
             )
-
-            bucket = small_m_counters_bucket(query.out_features // 128)
-            resident = lookup_device_constant(
-                _SMALL_M_COUNTERS_CONSTANT, resolved_device, key=(bucket,)
-            )
+            resident = _INTERNAL_SMALL_M_COUNTERS.get(counter_owner)
             resident_nbytes = (
                 resident.numel() * resident.element_size()
-                if isinstance(resident, torch.Tensor)
+                if resident is not None
                 else 0
             )
             persistent.append(
-                PersistentMemory(
-                    (
-                        _SMALL_M_COUNTERS_CONSTANT,
-                        resolved_device.type,
-                        resolved_device.index,
-                        bucket,
-                    ),
-                    bucket * 4,
-                    resident_nbytes,
-                )
+                PersistentMemory(counter_owner, n_blocks * 4, resident_nbytes)
             )
         lut_memory = _lut_memory(query, device)
         if lut_memory is not None:
@@ -475,8 +479,10 @@ def plan(
         )
 
         config = selection.config
-        include_builtin_hadamard = (
-            config.backend != "small_m_gemv" and _uses_builtin_hadamard(hadamard_128)
+        include_builtin_hadamard = config.backend != "small_m_gemv" and (
+            query.transform_mode == "builtin"
+            if hadamard_128 is None
+            else _uses_builtin_hadamard(hadamard_128)
         )
         programs = _compile_trellis(
             TUNING.encode_query(replace(query, autotune_effort="default")),
@@ -504,9 +510,26 @@ def plan(
         else:
             scratch = c_tmp
         if config.backend == "small_m_gemv":
-            from ._small_m_gemv import get_small_m_counters
+            n_blocks = query.out_features // 128
+            counter_owner = (
+                "gemm.trellis_linear.small_m_counters",
+                current_plan(),
+                device.ordinal,
+            )
+            counters = _INTERNAL_SMALL_M_COUNTERS.get(counter_owner)
+            if counters is None or counters.numel() < n_blocks:
+                counters = torch.zeros(
+                    n_blocks, dtype=torch.uint32, device=resolved_device
+                )
+                _INTERNAL_SMALL_M_COUNTERS[counter_owner] = counters
+            weight_validated = False
+            if weight.trellis.is_cuda:
+                from ._small_m_gemv import _validate_small_m_weight
 
-            counters = get_small_m_counters(resolved_device, query.out_features // 128)
+                _validate_small_m_weight(
+                    weight, programs["small_m_gemv"], resolved_device
+                )
+                weight_validated = True
             return _TrellisExecutionState(
                 query=query,
                 weight=weight,
@@ -519,6 +542,7 @@ def plan(
                 small_m_kernel=programs["small_m_gemv"],
                 small_m_partials=scratch,
                 small_m_counters=counters,
+                small_m_weight_validated=weight_validated,
             )
         launch = _W4A16GemmLaunch(kernel=programs["gemm"], c_tmp=scratch)
         from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
@@ -533,13 +557,22 @@ def plan(
             for k in ("had_pre", "had_pre_f16_fallback", "had_post")
             if k in programs
         )
+        if hadamard_128 is None:
+            if query.transform_mode == "builtin":
+                from b12x._lib.hadamard import had_r_128 as resolved_hadamard
+            else:
+                resolved_hadamard = _resolve_exl3_hadamard_128(
+                    None, allow_builtin_fallback=False
+                )
+        else:
+            resolved_hadamard = _resolve_exl3_hadamard_128(hadamard_128)
         return _TrellisExecutionState(
             query=query,
             weight=weight,
             device=resolved_device,
             launch=launch,
             execution_lut=lut,
-            hadamard_128=_resolve_exl3_hadamard_128(hadamard_128),
+            hadamard_128=resolved_hadamard,
             grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
             c_tmp_owner=c_tmp_owner,
             hadamard_programs=hadamard_programs,

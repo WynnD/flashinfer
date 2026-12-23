@@ -105,7 +105,12 @@ def run(
 
 
 def is_supported(device=None) -> bool:
-    """True on SM80/SM86/SM89 (Ampere/Ada) and SM120/SM121 (Blackwell) with CuTe DSL."""
+    """True on SM80/SM86/SM89 (Ampere/Ada) and SM120/SM121 (Blackwell) with CuTe DSL.
+
+    Per-query SM8x codebook/layout restrictions (e.g. ``lut_e4m3`` on
+    SM80/SM86 and BF16 ``lut_e4m3`` or paired layouts on SM8x) are enforced
+    fail-closed during planning.
+    """
     return default_is_supported(device, requires=META.requires, allow_sm8x=True)
 
 

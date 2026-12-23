@@ -16,6 +16,15 @@ pytest.importorskip("torch")
 REPO = Path(__file__).resolve().parents[3]
 B12X_DIR = REPO / "flashinfer/experimental/b12x"
 
+_SM8X_ALLOWLISTED_OPS = frozenset(
+    {
+        "gemm.trellis_linear",
+        "sequence.gdn_prefill",
+        "sequence.kda_prefill",
+        "sequence.ple_embedding",
+    }
+)
+
 
 def _on_disk_ops() -> list[str]:
     ops = []
@@ -133,13 +142,12 @@ def test_every_op_meta_contract():
             or (name.startswith("is_") and name.endswith("_supported"))
             for name in meta.entry_points
         ), meta.qualname
-        assert meta.archs and set(meta.archs) <= {
-            "sm80",
-            "sm86",
-            "sm89",
-            "sm120a",
-            "sm121a",
-        }, meta.qualname
+        allowed_archs = (
+            {"sm80", "sm86", "sm89", "sm120a", "sm121a"}
+            if meta.qualname in _SM8X_ALLOWLISTED_OPS
+            else {"sm120a", "sm121a"}
+        )
+        assert meta.archs and set(meta.archs) <= allowed_archs, meta.qualname
         assert meta.provenance.commit, f"{meta.qualname} missing provenance commit"
         assert meta.test_path and (REPO / meta.test_path).is_file(), (
             f"{meta.qualname} META.test_path {meta.test_path!r} does not exist"

@@ -146,7 +146,7 @@ def test_sm8x_delta_prefill_and_ple_arch_predicates(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     assert delta_cute._delta_prefill_supports_tma_and_stmatrix() is False
-    assert ple_prep._ple_uses_software_fp8(0) is False
+    assert ple_prep._ple_uses_software_fp8(0) is True
 
     for cap in ((8, 0), (8, 6)):
         with _offline_target(cap, 82):
@@ -173,12 +173,30 @@ def test_offline_target_ordinal_miss_does_not_probe_live_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", _fail_live)
 
     with _offline_target((8, 6), 82, ordinal=1):
+        sm86_key = b12x_compiler._DEVICE_ARCH_KEYS[1]
+        assert sm86_key[1] == (8, 6)
+        assert b12x_compiler.current_compile_arch_key(None) == sm86_key
+        assert b12x_compiler.current_compile_arch_key(1) == sm86_key
+        assert b12x_compiler.current_compile_arch_key(0) is None
+        assert delta_cute._delta_prefill_supports_tma_and_stmatrix(None) is False
+        assert delta_cute._delta_prefill_supports_tma_and_stmatrix(1) is False
         assert delta_cute._delta_prefill_supports_tma_and_stmatrix(0) is False
+        assert ple_prep._ple_uses_software_fp8(None) is True
+        assert ple_prep._ple_uses_software_fp8(1) is True
         assert ple_prep._ple_uses_software_fp8(0) is True
 
     with _offline_target((12, 0), 148, ordinal=1):
-        assert delta_cute._delta_prefill_supports_tma_and_stmatrix(0) is True
-        assert ple_prep._ple_uses_software_fp8(0) is False
+        sm120_key = b12x_compiler._DEVICE_ARCH_KEYS[1]
+        assert sm120_key[1] == (12, 0)
+        assert b12x_compiler.current_compile_arch_key(None) == sm120_key
+        assert b12x_compiler.current_compile_arch_key(1) == sm120_key
+        assert b12x_compiler.current_compile_arch_key(0) is None
+        assert delta_cute._delta_prefill_supports_tma_and_stmatrix(None) is True
+        assert delta_cute._delta_prefill_supports_tma_and_stmatrix(1) is True
+        assert delta_cute._delta_prefill_supports_tma_and_stmatrix(0) is False
+        assert ple_prep._ple_uses_software_fp8(None) is False
+        assert ple_prep._ple_uses_software_fp8(1) is False
+        assert ple_prep._ple_uses_software_fp8(0) is True
 
 
 @pytest.mark.cpu_only

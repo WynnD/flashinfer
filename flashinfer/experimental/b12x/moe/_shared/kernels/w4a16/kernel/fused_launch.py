@@ -11,7 +11,7 @@ from b12x.moe._shared.trellis_codebooks import (
     LUT_E4M3,
     MUL1,
     codebook_requires_lut,
-    is_half_bit_trellis,
+    is_mul1_only_trellis_bits,
     normalize_trellis_bits,
     trellis_planner_weight_bits,
     trellis_tile_u32,
@@ -247,10 +247,10 @@ def compile_w4a16_fused_moe(
     if intermediate_hadamard and not full_rotation:
         raise ValueError("intermediate_hadamard requires full_rotation")
     if intermediate_hadamard and (
-        str(trellis_codebook).lower() == MUL1 or is_half_bit_trellis(trellis_bits)
+        str(trellis_codebook).lower() == MUL1 or is_mul1_only_trellis_bits(trellis_bits)
     ):
         raise ValueError(
-            "intermediate_hadamard is incompatible with mul1 and half-bit trellis weights"
+            "intermediate_hadamard is incompatible with mul1, 1-bit, and half-bit trellis weights"
         )
     if collect_activation_amax and weight_layout == "trellis_t256":
         raise NotImplementedError(

@@ -423,7 +423,7 @@ class W4A16FusedMoeKernel:
                 self.trellis_bits
             ):
                 raise ValueError(
-                    "intermediate Hadamard is incompatible with mul1 and half-bit trellis weights"
+                    "intermediate Hadamard is incompatible with mul1, 1-bit, and half-bit trellis weights"
                 )
             if int(hidden_size) % 512 != 0:
                 raise ValueError(

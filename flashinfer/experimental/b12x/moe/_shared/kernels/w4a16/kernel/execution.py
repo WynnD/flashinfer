@@ -236,13 +236,13 @@ def _trellis256_dense_launch_geometry(
     return default
 
 
-def _resolve_exl3_hadamard_128(hadamard_128):
+def _resolve_exl3_hadamard_128(hadamard_128, *, allow_builtin_fallback: bool = True):
     """Resolve the EXL3 128-point Hadamard transform callable.
 
     When ``hadamard_128`` is ``None``, prefers ``exllamav3_ext.had_r_128`` so
     environments with the ExLlamaV3 extension installed retain identical
     behavior, and falls back to the built-in CuTe-DSL ``b12x._lib.hadamard.had_r_128``
-    when ``exllamav3_ext`` is unavailable.
+    when ``exllamav3_ext`` is unavailable and ``allow_builtin_fallback`` is True.
     """
     if hadamard_128 is None:
         try:
@@ -252,6 +252,11 @@ def _resolve_exl3_hadamard_128(hadamard_128):
         except ImportError:
             hadamard_128 = None
         if not callable(hadamard_128):
+            if not allow_builtin_fallback:
+                raise RuntimeError(
+                    "Trellis transform_mode='extension' requires "
+                    "exllamav3_ext.had_r_128"
+                )
             from b12x._lib.hadamard import had_r_128
 
             hadamard_128 = had_r_128

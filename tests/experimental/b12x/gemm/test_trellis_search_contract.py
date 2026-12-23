@@ -620,7 +620,7 @@ def test_small_m_gemv_eligible_defaults_and_smem_contract(device, bits, rows, dt
         # M > 8, non-MUL1 codebook, BF16 compute, and paired layouts fall back to cutedsl.
         (SM86_DEVICE, {"max_rows": 9}),
         (SM86_DEVICE, {"codebook": "mcg"}),
-        (SM86_DEVICE, {"codebook": "lut_e4m3"}),
+        (SM89_DEVICE, {"codebook": "lut_e4m3"}),
         (SM86_DEVICE, {"compute_dtype": "bfloat16"}),
         # Custom supplied transforms must never silently run the hardcoded WHT.
         (SM86_DEVICE, {"transform_mode": "supplied"}),
@@ -650,12 +650,76 @@ def test_small_m_gemv_ineligible_cases_stay_on_cutedsl(device, changes):
     assert not is_small_m_gemv_eligible(q, device)
     default = TUNING.default_config(q, device)
     assert default.backend == "cutedsl"
+    TUNING.validate_config(q, default, device)
     with pytest.raises(ValueError, match="invalid small_m_gemv"):
         TUNING.validate_config(
             q,
             TrellisConfig(backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128),
             device,
         )
+
+
+@pytest.mark.parametrize(
+    ("device", "layout", "changes"),
+    [
+        (
+            SM80_DEVICE,
+            "native",
+            {"codebook": "lut_e4m3", "bits": 3, "compute_dtype": "float16"},
+        ),
+        (
+            SM86_DEVICE,
+            "native",
+            {"codebook": "lut_e4m3", "bits": 3, "compute_dtype": "float16"},
+        ),
+        (
+            SM86_DEVICE,
+            "native",
+            {"codebook": "lut_e4m3", "bits": 3, "compute_dtype": "bfloat16"},
+        ),
+        (
+            SM89_DEVICE,
+            "native",
+            {"codebook": "lut_e4m3", "bits": 3, "compute_dtype": "bfloat16"},
+        ),
+        (SM86_DEVICE, "p24_k", {}),
+        (SM89_DEVICE, "p33_n", {}),
+    ],
+)
+def test_sm8x_unsupported_codebooks_and_pair_layouts_fail_closed(
+    device, layout, changes
+):
+    q = query(layout, **changes)
+    cfg = TUNING.default_config(q, device)
+    with pytest.raises(ValueError):
+        TUNING.validate_query(q, device)
+    with pytest.raises(ValueError):
+        TUNING.validate_config(q, cfg, device)
+
+
+@pytest.mark.parametrize(
+    ("device", "layout", "changes"),
+    [
+        (SM80_DEVICE, "native", {"codebook": "mul1", "bits": 1}),
+        (SM86_DEVICE, "native", {"codebook": "mcg", "bits": 4}),
+        (SM86_DEVICE, "native", {"codebook": "lut_fp16", "bits": 5}),
+        (
+            SM89_DEVICE,
+            "native",
+            {"codebook": "lut_e4m3", "bits": 3, "compute_dtype": "float16"},
+        ),
+        (
+            DEVICE,
+            "native",
+            {"codebook": "lut_e4m3", "bits": 3, "compute_dtype": "bfloat16"},
+        ),
+    ],
+)
+def test_sm8x_supported_codebooks_and_layouts_pass(device, layout, changes):
+    q = query(layout, **changes)
+    cfg = TUNING.default_config(q, device)
+    TUNING.validate_query(q, device)
+    TUNING.validate_config(q, cfg, device)
 
 
 def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch):
@@ -668,6 +732,11 @@ def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch)
         _TrellisExecutionState,
         _uses_builtin_hadamard,
         plan,
+        query_from_weight,
+    )
+    from b12x.gemm.trellis_linear._small_m_gemv import is_small_m_gemv_eligible
+    from b12x.moe._shared.kernels.w4a16.kernel.execution import (
+        _resolve_exl3_hadamard_128,
     )
     from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
 
@@ -686,7 +755,9 @@ def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch)
         trellis_codebook="mul1",
     )
     device_sm120 = SimpleNamespace(ordinal=0, identity=DEVICE)
-    device_sm86 = SimpleNamespace(ordinal=0, identity=SM86_DEVICE)
+    device_sm86 = SimpleNamespace(
+        ordinal=0, compute_capability=(8, 6), identity=SM86_DEVICE
+    )
     cutedsl_cfg = TrellisConfig(backend="cutedsl", block_rows=64, tile_k=64, tile_n=256)
     small_m_cfg = TrellisConfig(
         backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128
@@ -713,27 +784,73 @@ def test_compile_jobs_gate_builtin_hadamard_and_expose_dependencies(monkeypatch)
     )
     assert jobs_builtin[0].args[-1] is True
 
+    q_ext = query(max_rows=4, codebook="mul1", bits=4, transform_mode="extension")
+    q_builtin = query(max_rows=4, codebook="mul1", bits=4, transform_mode="builtin")
+    assert is_small_m_gemv_eligible(q_ext, device_sm86)
+    assert is_small_m_gemv_eligible(q_builtin, device_sm86)
+    assert not is_small_m_gemv_eligible(q_custom, device_sm86)
+
     # When exllamav3_ext is importable, transform_mode="extension" skips builtin had_pre/had_post.
     fake_ext = types.ModuleType("exllamav3_ext")
     fake_ext.had_r_128 = lambda *a, **kw: None
     monkeypatch.setitem(sys.modules, "exllamav3_ext", fake_ext)
-    q_ext = query(max_rows=4, codebook="mul1", bits=4, transform_mode="extension")
+    assert (
+        query_from_weight(
+            weight, max_rows=4, input_dtype=torch.bfloat16
+        ).transform_mode
+        == "extension"
+    )
     assert not _uses_builtin_hadamard(None)
+    assert _resolve_exl3_hadamard_128(None) is fake_ext.had_r_128
     jobs_ext = plan(q_ext, weight=weight)._compile_jobs(cutedsl_cfg, device_sm120)
     assert jobs_ext[0].args[-1] is False
+    jobs_builtin = plan(q_builtin, weight=weight)._compile_jobs(
+        cutedsl_cfg, device_sm120
+    )
+    assert jobs_builtin[0].args[-1] is True
+    jobs_builtin_small = plan(q_builtin, weight=weight)._compile_jobs(
+        small_m_cfg, device_sm86
+    )
+    assert jobs_builtin_small[0].args[-1] is False
 
     # Stub/namespace exllamav3_ext lacking had_r_128 falls back to builtin had_r_128.
     stub_ext = types.ModuleType("exllamav3_ext")
     monkeypatch.setitem(sys.modules, "exllamav3_ext", stub_ext)
     assert _uses_builtin_hadamard(None)
+    assert (
+        query_from_weight(
+            weight, max_rows=4, input_dtype=torch.bfloat16
+        ).transform_mode
+        == "builtin"
+    )
+    jobs_ext_stub = plan(q_ext, weight=weight)._compile_jobs(
+        cutedsl_cfg, device_sm120
+    )
+    assert jobs_ext_stub[0].args[-1] is False
+    assert _resolve_exl3_hadamard_128(None) is had_r_128
 
-    # When exllamav3_ext is absent, cutedsl compiles builtin had_pre/had_post, while small_m_gemv does not.
+    # When exllamav3_ext is absent, extension requires the extension transform;
+    # builtin compiles had_pre/had_post on cutedsl and skips them on small_m_gemv.
     monkeypatch.setitem(sys.modules, "exllamav3_ext", None)
     assert _uses_builtin_hadamard(None)
+    assert (
+        query_from_weight(
+            weight, max_rows=4, input_dtype=torch.bfloat16
+        ).transform_mode
+        == "builtin"
+    )
+    with pytest.raises(RuntimeError, match="requires exllamav3_ext.had_r_128"):
+        _resolve_exl3_hadamard_128(None, allow_builtin_fallback=False)
     jobs_fallback = plan(q_ext, weight=weight)._compile_jobs(cutedsl_cfg, device_sm120)
-    assert jobs_fallback[0].args[-1] is True
-    jobs_small_m = plan(q_ext, weight=weight)._compile_jobs(small_m_cfg, device_sm86)
-    assert jobs_small_m[0].args[-1] is False
+    assert jobs_fallback[0].args[-1] is False
+    jobs_builtin_fallback = plan(q_builtin, weight=weight)._compile_jobs(
+        cutedsl_cfg, device_sm120
+    )
+    assert jobs_builtin_fallback[0].args[-1] is True
+    jobs_builtin_small = plan(q_builtin, weight=weight)._compile_jobs(
+        small_m_cfg, device_sm86
+    )
+    assert jobs_builtin_small[0].args[-1] is False
 
     # __b12x_dependencies__ exposes hadamard programs alongside launch.kernel when present.
     gemm_prog = object()
@@ -890,10 +1007,83 @@ def test_small_m_counters_device_constant_contract_and_persistent_memory():
     counter_entries = [
         entry
         for entry in mem.persistent
-        if isinstance(entry.key, tuple) and entry.key[0] == _SMALL_M_COUNTERS_CONSTANT
+        if isinstance(entry.key, tuple)
+        and entry.key[0] == "gemm.trellis_linear.small_m_counters"
     ]
     assert len(counter_entries) == 1
-    assert counter_entries[0].required_nbytes == 4096 * 4
+    assert counter_entries[0].key == (
+        "gemm.trellis_linear.small_m_counters",
+        p,
+        0,
+    )
+    assert counter_entries[0].required_nbytes == (4096 // 128) * 4
+
+
+def test_small_m_counters_are_isolated_per_plan(monkeypatch):
+    import torch
+
+    from b12x.gemm.trellis_linear import _preparation as prep
+    from b12x.gemm.trellis_linear._preparation import plan
+    from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+    from b12x.preparation.types import _plan_scope
+
+    empty = torch.empty(0)
+    weight = PreparedTrellis256DenseWeight(
+        trellis=empty,
+        suh=empty,
+        svh=empty,
+        scale=empty,
+        global_scale=empty,
+        workspace=empty,
+        in_features=4096,
+        out_features=4096,
+        params_dtype=torch.float16,
+        trellis_bits=4,
+        trellis_codebook="mul1",
+    )
+    q = query(max_rows=2, codebook="mul1", bits=4)
+    p1 = plan(q, weight=weight)
+    p2 = plan(q, weight=weight)
+    cfg = TrellisConfig(backend="small_m_gemv", block_rows=8, tile_k=128, tile_n=128)
+    device = SimpleNamespace(ordinal=0, identity=SM86_DEVICE)
+    cpu_device = torch.device("cpu")
+    monkeypatch.setattr(
+        prep, "_compile_trellis", lambda *args, **kwargs: {"small_m_gemv": object()}
+    )
+    monkeypatch.setattr(prep, "load_programs", lambda programs: None)
+    monkeypatch.setattr(
+        prep,
+        "torch",
+        SimpleNamespace(
+            device=lambda *args: cpu_device,
+            empty=torch.empty,
+            zeros=torch.zeros,
+            float32=torch.float32,
+            uint32=torch.uint32,
+        ),
+    )
+
+    with _plan_scope(p1):
+        mem1 = p1._memory_requirements(cfg, device)
+        st1 = p1._materialize(SimpleNamespace(config=cfg), device)
+    with _plan_scope(p2):
+        mem2 = p2._memory_requirements(cfg, device)
+        st2 = p2._materialize(SimpleNamespace(config=cfg), device)
+
+    entries1 = [
+        e for e in mem1.persistent if e.key[0] == "gemm.trellis_linear.small_m_counters"
+    ]
+    entries2 = [
+        e for e in mem2.persistent if e.key[0] == "gemm.trellis_linear.small_m_counters"
+    ]
+    assert entries1[0].key == ("gemm.trellis_linear.small_m_counters", p1, 0)
+    assert entries2[0].key == ("gemm.trellis_linear.small_m_counters", p2, 0)
+    assert entries1[0].key != entries2[0].key
+    assert st1.small_m_counters is not st2.small_m_counters
+    for counters in (st1.small_m_counters, st2.small_m_counters):
+        assert counters.dtype == torch.uint32
+        assert counters.numel() == 4096 // 128
+        assert int(counters.sum().item()) == 0
 
 
 def test_run_small_m_gemv_validates_inputs_alignment_capture_and_device_context(

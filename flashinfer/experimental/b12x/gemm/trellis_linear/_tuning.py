@@ -59,7 +59,7 @@ def validate_query(query):
         or query.output_dtype != query.input_dtype
         or query.output_mode not in ("functional", "provided")
         or query.c_tmp_mode not in ("internal", "provided")
-        or query.transform_mode not in ("extension", "supplied")
+        or query.transform_mode not in ("extension", "builtin", "supplied")
         or any(
             type(value) is not bool
             for value in (
@@ -109,6 +109,38 @@ def validate_query(query):
         )
 
 
+def _device_compute_capability(device) -> tuple[int, int] | None:
+    cc = getattr(device, "compute_capability", None)
+    if cc is None:
+        identity = getattr(device, "identity", None)
+        cc = getattr(identity, "compute_capability", None)
+    if isinstance(cc, (tuple, list)) and len(cc) >= 2:
+        return (int(cc[0]), int(cc[1]))
+    return None
+
+
+def _validate_device_query(query: TrellisQuery, device) -> None:
+    cc = _device_compute_capability(device)
+    if cc is None or cc[0] >= 10:
+        return
+    if query.weight_layout != "native":
+        raise ValueError(
+            f"compact Trellis pair layout {query.weight_layout!r} requires SM120+; "
+            f"unsupported on SM{cc[0]}{cc[1]}"
+        )
+    if query.codebook == "lut_e4m3":
+        if cc < (8, 9):
+            raise ValueError(
+                "trellis_linear codebook 'lut_e4m3' requires SM89+ (float16 compute) "
+                f"or SM120+ (bfloat16 compute); unsupported on SM{cc[0]}{cc[1]}"
+            )
+        if query.compute_dtype == "bfloat16":
+            raise ValueError(
+                "trellis_linear codebook 'lut_e4m3' with bfloat16 compute requires "
+                f"SM120+; unsupported on SM{cc[0]}{cc[1]}"
+            )
+
+
 def _shared_memory_bytes(query, config):
     """Size the native dense allocation used by W4A16GemmKernel."""
     from b12x.moe._shared.kernels.w4a16.kernel.config import _reduction_shared_bytes
@@ -141,6 +173,7 @@ def validate_config(query, config, device):
         small_m_gemv_shared_memory_bytes,
     )
 
+    _validate_device_query(query, device)
     if isinstance(config, TrellisConfig) and config.backend == "small_m_gemv":
         if (
             not is_small_m_gemv_eligible(query, device)
@@ -425,6 +458,7 @@ def _validate_query(query, device) -> None:
     if not isinstance(query, TrellisQuery):
         raise TypeError("query must be TrellisQuery")
     validate_query(query)
+    _validate_device_query(query, device)
 
 
 def launch_options(query, config):

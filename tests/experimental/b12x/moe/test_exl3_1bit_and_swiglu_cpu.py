@@ -531,8 +531,11 @@ from b12x._lib import hadamard
 from b12x.gemm.trellis_linear._small_m_gemv import compile_small_m_gemv
 from b12x.moe._shared.kernels.exl3_small_m_moe import (
     compile_moe_small_m_swiglu_w13_bridge,
+    compile_moe_small_m_w1_bridge,
     compile_moe_small_m_w2_reduce,
 )
+from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import compile_w4a16_fused_moe
+from b12x.moe._shared.kernels.w4a16.kernel.gemm_launch import compile_w4a16_gemm
 
 compile_small_m_gemv(
     m_rows=2,
@@ -543,6 +546,15 @@ compile_small_m_gemv(
     out_dtype_name="bfloat16",
     sm_count=sm_count,
     device_ordinal=0,
+)
+compile_moe_small_m_w1_bridge(
+    size_k=256,
+    size_n=256,
+    top_k=2,
+    bits=1,
+    in_dtype_name="bfloat16",
+    device_ordinal=0,
+    warps_k=4,
 )
 compile_moe_small_m_swiglu_w13_bridge(
     size_k=256,
@@ -564,7 +576,75 @@ compile_moe_small_m_w2_reduce(
     warps_k=4,
     split_k=1,
 )
+hadamard._compile_expert_pre("bfloat16", 2, 0)
+hadamard._compile_expert_bridge(0)
 hadamard._compile_expert_swiglu_bridge(0)
+hadamard._compile_expert_post_reduce("bfloat16", 2, 0)
+
+
+def compile_trellis_gemm(**overrides):
+    kwargs = dict(
+        size_m=4,
+        size_n=256,
+        size_k=256,
+        num_experts=1,
+        top_k=1,
+        mul_topk_weights=False,
+        tile_n=128,
+        tile_k=64,
+        moe_block_size=16,
+        max_m_blocks=1,
+        element_dtype="fp16",
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="packed",
+        trellis_bits=1,
+        trellis_codebook="mul1",
+        dense_route_fast_path=True,
+    )
+    kwargs.update(overrides)
+    return compile_w4a16_gemm(**kwargs)
+
+
+compile_trellis_gemm()
+if arch[0] == 8:
+    compile_trellis_gemm(
+        element_dtype="bf16", trellis_bits=4, trellis_codebook="mcg"
+    )
+    compile_trellis_gemm(
+        element_dtype="fp16", trellis_bits=5, trellis_codebook="lut_fp16"
+    )
+    if arch == (8, 9):
+        compile_trellis_gemm(
+            element_dtype="fp16", trellis_bits=3, trellis_codebook="lut_e4m3"
+        )
+if arch[0] == 12:
+    compile_w4a16_fused_moe(
+        size_m=1,
+        hidden_size=256,
+        intermediate_size=128,
+        num_experts=4,
+        top_k=2,
+        activation="silu",
+        apply_router_weight_on_input=False,
+        zero_fc2_output=False,
+        moe_block_size=8,
+        max_m_blocks=4,
+        element_dtype="fp16",
+        fast_math=True,
+        sms=sm_count,
+        max_shared_mem=smem,
+        weight_layout="trellis_t256",
+        scale_format="e4m3_k32",
+        w13_layout="trellis_t256_proj",
+        trellis_bits=1,
+        trellis_codebook="mul1",
+        force_tile_config=(64, 128, 64, 128),
+        intermediate_rotation=True,
+        full_rotation=True,
+        external_input_boundary=False,
+        rotation_input_dtype="fp16",
+    )
 
 cache_root = os.environ["B12X_COMPILE_CACHE_DIR"]
 o_sizes = []
@@ -619,4 +699,11 @@ def test_offline_compilation_exl3_small_m_paths_across_archs(
     )
     assert proc.returncode == 0, f"{cute_arch} offline compile failed:\n{proc.stderr}"
     result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["o_non_empty"] >= 4, result
+    expected_min = 9
+    if arch[0] == 8:
+        expected_min += 2
+        if arch == (8, 9):
+            expected_min += 1
+    if arch[0] == 12:
+        expected_min += 1
+    assert result["o_non_empty"] >= expected_min, result

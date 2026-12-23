@@ -1,13 +1,24 @@
 """Trellis-coded dense linear for SM12x and Ampere/Ada small-M MUL1 decode.
 
 The operation consumes the checkpoint-native ``trellis_t256`` payload
-(``mcg``, ``mul1``, or ``lut_e4m3`` codebooks) and its two Hadamard sign
-vectors. Preparation validates and records zero-copy views; execution performs
-input rotation, a W4A16 or direct E4M3-W4A8 GEMM, and output rotation (or a
-single fused ``small_m_gemv`` launch for eligible ``M <= 8`` MUL1 queries on
-SM80/SM86/SM89). Callers that need CUDA-graph capture must provide stable
-``output``, ``c_tmp``, and (on the ``cutedsl`` backend) ``gemm_output`` /
-rotation scratch tensors to :func:`run`.
+(``mcg``, ``mul1``, ``lut_fp16``, or ``lut_e4m3`` codebooks) and its two
+Hadamard sign vectors. Preparation validates and records zero-copy views;
+execution performs input rotation, a W4A16 or direct E4M3-W4A8 GEMM, and
+output rotation (or a single fused ``small_m_gemv`` launch for eligible
+``M <= 8`` MUL1 queries on SM80/SM86/SM89). Callers that need CUDA-graph
+capture must provide stable ``output``, ``c_tmp``, and (on the ``cutedsl``
+backend) ``gemm_output`` / rotation scratch tensors to :func:`run`.
+
+Per-architecture contract:
+
+- SM80/SM86: native-layout ``mul1``, ``mcg``, and ``lut_fp16``
+  (``small_m_gemv`` for ``M <= 8`` ``mul1`` FP16-compute, ``cutedsl``
+  otherwise); ``lut_e4m3`` and compact pair layouts fail closed.
+- SM89: native-layout ``mul1``, ``mcg``, ``lut_fp16``, and FP16-compute
+  ``lut_e4m3``; BF16-compute ``lut_e4m3`` and compact pair layouts fail
+  closed.
+- SM120/SM121: all recipes (``mcg``, ``mul1``, ``lut_fp16``, ``lut_e4m3``
+  FP16/BF16, native and compact pair layouts).
 """
 
 from __future__ import annotations
@@ -48,7 +59,14 @@ META = OpMeta(
     ),
     test_path="tests/experimental/b12x/gemm/test_trellis_linear.py",
     since="1.0.1",
-    notes="Trellis-coded dense W4A16 and direct E4M3-W4A8 linear.",
+    notes=(
+        "Trellis-coded dense W4A16 and direct E4M3-W4A8 linear. SM80/SM86 "
+        "support native mul1/mcg/lut_fp16 (small_m_gemv for M<=8 mul1 "
+        "FP16-compute, cutedsl otherwise); lut_e4m3 and pair layouts fail "
+        "closed. SM89 adds FP16-compute lut_e4m3; BF16 lut_e4m3 and pair "
+        "layouts fail closed. SM120/SM121 support all recipes, dtypes, and "
+        "native/compact pair layouts."
+    ),
 )
 
 if TYPE_CHECKING:

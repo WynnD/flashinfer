@@ -1517,14 +1517,17 @@ def current_compile_arch_key(
     """Return the compile target arch key for ``device_ordinal`` or the active target.
 
     When offline compilation is active, lookups stay strictly inside the
-    configured offline target table rather than probing live CUDA devices.
+    configured offline target table rather than probing live CUDA devices,
+    falling back to the active offline ordinal only when ``device_ordinal``
+    is ``None``.
     """
     if _OFFLINE_COMPILE_DEVICE_ORDINAL is not None:
-        if device_ordinal is not None:
-            key = _DEVICE_ARCH_KEYS.get(int(device_ordinal))
-            if key is not None:
-                return key
-        return _DEVICE_ARCH_KEYS.get(int(_OFFLINE_COMPILE_DEVICE_ORDINAL))
+        target_ordinal = (
+            int(_OFFLINE_COMPILE_DEVICE_ORDINAL)
+            if device_ordinal is None
+            else int(device_ordinal)
+        )
+        return _DEVICE_ARCH_KEYS.get(target_ordinal)
     ordinal = (
         _current_device_ordinal() if device_ordinal is None else int(device_ordinal)
     )

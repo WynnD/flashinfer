@@ -60,16 +60,18 @@ def _hash_query(query):
 
 
 def _ple_uses_software_fp8(ordinal: int | None) -> bool:
-    """Return True when the target device lacks hardware FP8 E4M3FN (< (8, 9))."""
+    """Return True when the target device lacks hardware FP8 E4M3FN (< (8, 9)).
+
+    Fails closed to software FP8 (``True``) when the target architecture
+    cannot be resolved.
+    """
     arch_key = current_compile_arch_key(ordinal)
     if arch_key is None or len(arch_key) < 2:
-        return False
+        return True
     cap = arch_key[1]
-    return (
-        isinstance(cap, (tuple, list))
-        and len(cap) == 2
-        and (int(cap[0]), int(cap[1])) < (8, 9)
-    )
+    if not (isinstance(cap, (tuple, list)) and len(cap) == 2):
+        return True
+    return (int(cap[0]), int(cap[1])) < (8, 9)
 
 
 def _resolve_software_fp8(device) -> bool:

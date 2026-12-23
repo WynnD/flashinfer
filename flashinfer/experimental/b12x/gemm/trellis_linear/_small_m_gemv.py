@@ -24,7 +24,7 @@ import torch
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
-from b12x._lib.hadamard import _wht128_warp
+from b12x._lib.hadamard import _load4_f32, _wht128_warp
 from b12x._lib.intrinsics.atomics import (
     atom_add_acq_rel_gpu_u32,
     ld_shared_f32,
@@ -112,7 +112,7 @@ def is_small_m_gemv_eligible(query, device) -> bool:
         and query.compute_dtype == "float16"
         and query.input_dtype in ("float16", "bfloat16")
         and query.output_dtype == query.input_dtype
-        and query.transform_mode == "extension"
+        and query.transform_mode in ("extension", "builtin")
         and not (
             query.gemm_output_provided
             or query.input_f16_provided
@@ -207,7 +207,12 @@ def small_m_counters_bucket(min_blocks: int) -> int:
 
 
 def get_small_m_counters(device: torch.device, min_blocks: int) -> torch.Tensor:
-    """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``."""
+    """Return a zero-initialized uint32 counter buffer via ``b12x._lib.device_constants``.
+
+    ``trellis_linear.plan`` allocates per-plan isolated counters; this helper is
+    only for sequential single-stream manual ``run_small_m_gemv`` callers.
+    Concurrent streams must pass a dedicated zero-initialized uint32 tensor.
+    """
     from b12x._lib.device_constants import get_device_constant
 
     bucket = small_m_counters_bucket(min_blocks)
@@ -280,9 +285,9 @@ class TrellisMul1FusedSmallMKernel:
     def __call__(
         self,
         x_ptr: cute.Pointer,
-        suh_ptr: cute.Pointer,
+        suh_ptr: Int64,
         trellis_ptr: Int64,
-        svh_ptr: cute.Pointer,
+        svh_ptr: Int64,
         out_ptr: Int64,
         partials_ptr: Int64,
         counters_ptr: Int64,
@@ -322,9 +327,9 @@ class TrellisMul1FusedSmallMKernel:
     def kernel(
         self,
         x_ptr: cute.Pointer,
-        suh_ptr: cute.Pointer,
+        suh_ptr: Int64,
         trellis_ptr: Int64,
-        svh_ptr: cute.Pointer,
+        svh_ptr: Int64,
         out_ptr: Int64,
         partials_ptr: Int64,
         counters_ptr: Int64,
@@ -401,10 +406,7 @@ class TrellisMul1FusedSmallMKernel:
         c = c_base
         while c < c_end:
             k_col = c * Int32(128) + lane * Int32(4)
-            u0 = Float32(suh_ptr[Int64(k_col + Int32(0))])
-            u1 = Float32(suh_ptr[Int64(k_col + Int32(1))])
-            u2 = Float32(suh_ptr[Int64(k_col + Int32(2))])
-            u3 = Float32(suh_ptr[Int64(k_col + Int32(3))])
+            u0, u1, u2, u3 = _load4_f32(suh_ptr + Int64(k_col) * Int64(2), False)
             cur_x_base = smem_x_base + x_buf * x_buf_stride_bytes
             m = warp
             while m < Int32(self.m_rows):
@@ -555,10 +557,9 @@ class TrellisMul1FusedSmallMKernel:
         col_base = Int32(n_block) * Int32(128) + lane * Int32(4)
 
         if cutlass.const_expr(self.split_k == 1):
-            s0 = Float32(svh_ptr[Int64(col_base + Int32(0))])
-            s1 = Float32(svh_ptr[Int64(col_base + Int32(1))])
-            s2_v = Float32(svh_ptr[Int64(col_base + Int32(2))])
-            s3 = Float32(svh_ptr[Int64(col_base + Int32(3))])
+            s0, s1, s2_v, s3 = _load4_f32(
+                svh_ptr + Int64(col_base) * Int64(2), False
+            )
 
             m = warp
             while m < Int32(self.m_rows):
@@ -642,10 +643,9 @@ class TrellisMul1FusedSmallMKernel:
             cute.arch.sync_threads()
 
             if smem_flag[0] == Int32(1):
-                s0 = Float32(svh_ptr[Int64(col_base + Int32(0))])
-                s1 = Float32(svh_ptr[Int64(col_base + Int32(1))])
-                s2_v = Float32(svh_ptr[Int64(col_base + Int32(2))])
-                s3 = Float32(svh_ptr[Int64(col_base + Int32(3))])
+                s0, s1, s2_v, s3 = _load4_f32(
+                    svh_ptr + Int64(col_base) * Int64(2), False
+                )
 
                 m = warp
                 while m < Int32(self.m_rows):
@@ -734,22 +734,20 @@ def compile_small_m_gemv(
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=cache_key)
     p_x = make_ptr(in_dt, 16, cute.AddressSpace.gmem, assumed_align=2)
-    p_suh = make_ptr(Float16, 16, cute.AddressSpace.gmem, assumed_align=8)
-    p_svh = make_ptr(Float16, 16, cute.AddressSpace.gmem, assumed_align=8)
     with torch.cuda.device(device_ordinal):
         compiled = compile_cute(
             entry,
             p_x,
-            p_suh,
             Int64(16),
-            p_svh,
+            Int64(16),
+            Int64(16),
             Int64(16),
             Int64(16),
             Int64(16),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "gemm.trellis_linear.small_m_gemv",
-                2,
+                3,
                 (
                     m_rows,
                     size_k,
@@ -784,6 +782,53 @@ def _dtype_from_name(name: str) -> torch.dtype:
     raise TypeError(f"unsupported small_m_gemv dtype name {name!r}")
 
 
+def _validate_small_m_weight(
+    weight,
+    compiled: SmallMGemvCompileResult,
+    device: torch.device,
+) -> None:
+    """Validate a prepared dense weight against a compiled small-M specialization."""
+    if (
+        not isinstance(weight.trellis, torch.Tensor)
+        or weight.trellis.device != device
+    ):
+        raise ValueError("x and prepared dense weight must be on the same CUDA device")
+    if weight.trellis.dtype not in _TRELLIS_PAYLOAD_DTYPES:
+        raise TypeError(
+            f"prepared dense trellis payload must be int16/uint16/int32/uint32, got {weight.trellis.dtype}"
+        )
+    if not weight.trellis.is_contiguous() or int(weight.trellis.data_ptr()) % 16 != 0:
+        raise ValueError(
+            "prepared dense trellis payload must be contiguous and 16-byte aligned"
+        )
+    trellis_nbytes = int(weight.trellis.numel()) * int(weight.trellis.element_size())
+    if trellis_nbytes != compiled.required_trellis_bytes:
+        raise ValueError(
+            f"prepared dense trellis payload has {trellis_nbytes} bytes, "
+            f"expected {compiled.required_trellis_bytes} bytes for K={compiled.size_k}, "
+            f"N={compiled.size_n}, bits={compiled.bits}"
+        )
+    for name, scale, expected_len in (
+        ("suh", weight.suh, compiled.size_k),
+        ("svh", weight.svh, compiled.size_n),
+    ):
+        if (
+            not isinstance(scale, torch.Tensor)
+            or scale.device != device
+            or not scale.is_contiguous()
+            or int(scale.data_ptr()) % 8 != 0
+        ):
+            raise ValueError(
+                f"prepared dense {name} must be contiguous and 8-byte aligned on {device}"
+            )
+        if scale.dtype != torch.float16:
+            raise TypeError(f"prepared dense {name} must be float16, got {scale.dtype}")
+        if tuple(scale.shape) != (expected_len,):
+            raise ValueError(
+                f"prepared dense {name} must have shape {(expected_len,)}, got {tuple(scale.shape)}"
+            )
+
+
 def run_small_m_gemv(
     x: torch.Tensor,
     weight,
@@ -792,6 +837,7 @@ def run_small_m_gemv(
     partials: torch.Tensor,
     counters: torch.Tensor,
     output: torch.Tensor | None = None,
+    _weight_validated: bool = False,
 ) -> torch.Tensor:
     """Execute one prepared fused small-M EXL3 MUL1 GEMV."""
     if not isinstance(compiled, SmallMGemvCompileResult):
@@ -826,44 +872,8 @@ def run_small_m_gemv(
             f"small_m_gemv launch shape (M={m}, K={size_k}, N={size_n}) does not match "
             f"compiled specialization (M={compiled.m_rows}, K={compiled.size_k}, N={compiled.size_n})"
         )
-    if (
-        not isinstance(weight.trellis, torch.Tensor)
-        or weight.trellis.device != x.device
-    ):
-        raise ValueError("x and prepared dense weight must be on the same CUDA device")
-    if weight.trellis.dtype not in _TRELLIS_PAYLOAD_DTYPES:
-        raise TypeError(
-            f"prepared dense trellis payload must be int16/uint16/int32/uint32, got {weight.trellis.dtype}"
-        )
-    if not weight.trellis.is_contiguous() or int(weight.trellis.data_ptr()) % 16 != 0:
-        raise ValueError(
-            "prepared dense trellis payload must be contiguous and 16-byte aligned"
-        )
-    trellis_nbytes = int(weight.trellis.numel()) * int(weight.trellis.element_size())
-    if trellis_nbytes != compiled.required_trellis_bytes:
-        raise ValueError(
-            f"prepared dense trellis payload has {trellis_nbytes} bytes, "
-            f"expected {compiled.required_trellis_bytes} bytes for K={size_k}, N={size_n}, bits={compiled.bits}"
-        )
-    for name, scale, expected_len in (
-        ("suh", weight.suh, size_k),
-        ("svh", weight.svh, size_n),
-    ):
-        if (
-            not isinstance(scale, torch.Tensor)
-            or scale.device != x.device
-            or not scale.is_contiguous()
-            or int(scale.data_ptr()) % 8 != 0
-        ):
-            raise ValueError(
-                f"prepared dense {name} must be contiguous and 8-byte aligned on {x.device}"
-            )
-        if scale.dtype != torch.float16:
-            raise TypeError(f"prepared dense {name} must be float16, got {scale.dtype}")
-        if tuple(scale.shape) != (expected_len,):
-            raise ValueError(
-                f"prepared dense {name} must have shape {(expected_len,)}, got {tuple(scale.shape)}"
-            )
+    if not _weight_validated:
+        _validate_small_m_weight(weight, compiled, x.device)
     required_partials = compiled.required_partials_elements
     if (
         not isinstance(partials, torch.Tensor)
@@ -903,19 +913,13 @@ def run_small_m_gemv(
         )
         in_dt = BFloat16 if x.dtype == torch.bfloat16 else Float16
         p_x = make_ptr(in_dt, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=2)
-        p_suh = make_ptr(
-            Float16, weight.suh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
-        )
-        p_svh = make_ptr(
-            Float16, weight.svh.data_ptr(), cute.AddressSpace.gmem, assumed_align=8
-        )
         run_compiled(
             compiled.compiled,
             (
                 p_x,
-                p_suh,
+                Int64(weight.suh.data_ptr()),
                 Int64(weight.trellis.data_ptr()),
-                p_svh,
+                Int64(weight.svh.data_ptr()),
                 Int64(output.data_ptr()),
                 Int64(partials.data_ptr()),
                 Int64(counters.data_ptr()),
