@@ -743,15 +743,15 @@ def packed_dequant_mul1_to_half2x4(
     Matches ExLlamaV3 ``codebook.cuh`` ``cb == 2`` (multiplier ``0x83DCD12D``,
     unsigned byte-sum via ``dp4a`` biased by ``0x6400`` to produce exact FP16
     ``1024 + byte_sum``, followed by ``fma.rn.f16x2`` with ``0x1eee`` and
-    ``0xc931``). Supports integer bitrates 2..5 and half-bit rates 1.5, 2.5,
+    ``0xc931``). Supports integer bitrates 1..5 and half-bit rates 1.5, 2.5,
     and 3.5 whose four-window groups fit in a 32-bit funnel window.
     """
     try:
-        bits = normalize_trellis_bits(bits, allowed=(1.5, 2, 2.5, 3, 3.5, 4, 5))
+        bits = normalize_trellis_bits(bits, allowed=(1, 1.5, 2, 2.5, 3, 3.5, 4, 5))
     except ValueError as exc:
         raise ValueError(
             f"unsupported 32-bit window MUL1 bitrate {bits!r}; expected one of "
-            "(1.5, 2, 2.5, 3, 3.5, 4, 5) "
+            "(1, 1.5, 2, 2.5, 3, 3.5, 4, 5) "
             "(6-bit requires packed_dequant_mul1_stream_*)"
         ) from exc
     if is_half_bit_trellis(bits):

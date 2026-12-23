@@ -10,6 +10,7 @@ from b12x.sequence.ple_hash.reference import ple_hash_packed_reference
 _BF16_MODE = "bf16"
 _FP8_MODE = "fp8_e4m3_per_tensor"
 _NVFP4_MODE = "nvfp4_group16"
+_EXL3_NGRAM_4BIT_MODE = "exl3_ngram_4bit"
 _E2M1_VALUES = (
     0.0,
     0.5,
@@ -66,6 +67,56 @@ def _dequantize_selected_nvfp4(
     ).reshape(*packed.shape[:-1], head_dim)
 
 
+def _dequantize_selected_exl3_ngram_4bit(
+    packed: torch.Tensor,
+    head_bias: torch.Tensor,
+    *,
+    head_dim: int,
+) -> torch.Tensor:
+    """Dequantize selected ExLlamaV3 K=4 MUL1 n-gram rows to BF16."""
+    if head_dim <= 0 or head_dim % 4:
+        raise ValueError(
+            f"exl3_ngram_4bit head_dim must be positive and divisible by 4, "
+            f"got {head_dim}"
+        )
+    words = 1 + head_dim // 4
+    if packed.ndim < 1 or int(packed.shape[-1]) != words:
+        raise TypeError(
+            f"exl3_ngram_4bit weight rows must have width {words}, "
+            f"got {tuple(packed.shape)}"
+        )
+    if packed.dtype != torch.int16:
+        raise TypeError(
+            f"exl3_ngram_4bit weight must have dtype torch.int16, got {packed.dtype}"
+        )
+    if head_bias.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            "exl3_ngram_4bit head_bias must be float16 or bfloat16, got "
+            f"{head_bias.dtype}"
+        )
+    scale = packed[..., 0].contiguous().view(torch.float16).to(torch.float32)
+    words_i64 = packed.to(torch.int64) & 0xFFFF
+    positions = torch.arange(head_dim, dtype=torch.int64, device=packed.device)
+    nibbles = (words_i64[..., 1 + (positions >> 2)] >> ((positions & 3) * 4)) & 0xF
+    state = torch.zeros_like(nibbles)
+    for shift in range(4):
+        state = state | (torch.roll(nibbles, shifts=shift, dims=-1) << (4 * shift))
+    prod = (state * 0x83DCD12D) & 0xFFFFFFFF
+    bsum = (
+        (prod & 0xFF)
+        + ((prod >> 8) & 0xFF)
+        + ((prod >> 16) & 0xFF)
+        + ((prod >> 24) & 0xFF)
+    )
+    val_f16 = (
+        (1024 + bsum).to(torch.float32) * 0.00676727294921875 + (-10.3828125)
+    ).to(torch.float16)
+    values = val_f16.to(torch.float32) * scale.unsqueeze(-1) + head_bias.to(
+        torch.float32
+    )
+    return values.to(torch.bfloat16)
+
+
 def lookup(
     weight: torch.Tensor,
     weight_scale: torch.Tensor | None,
@@ -80,7 +131,7 @@ def lookup(
 ) -> torch.Tensor:
     """Gather selected local rows, then dequantize and flatten n-gram heads."""
     mode = str(quant_mode)
-    if mode not in (_BF16_MODE, _FP8_MODE, _NVFP4_MODE):
+    if mode not in (_BF16_MODE, _FP8_MODE, _NVFP4_MODE, _EXL3_NGRAM_4BIT_MODE):
         raise ValueError(f"unsupported quant_mode {mode!r}")
     if weight.ndim != 2:
         raise TypeError("weight must be a rank-2 tensor")
@@ -119,7 +170,7 @@ def lookup(
             )
         if weight_scale_2 is not None:
             raise ValueError("FP8 lookup does not accept weight_scale_2")
-    else:
+    elif mode == _NVFP4_MODE:
         if head_dim % 16:
             raise ValueError(
                 f"NVFP4 logical head width must be divisible by 16, got {head_dim}"
@@ -145,6 +196,28 @@ def lookup(
             raise TypeError(
                 "NVFP4 weight_scale_2 must have shape (1,) and dtype torch.float32"
             )
+    else:
+        if head_dim % 4:
+            raise ValueError(
+                f"exl3_ngram_4bit head width must be divisible by 4, got {head_dim}"
+            )
+        if weight.dtype != torch.int16 or int(weight.shape[1]) != 1 + head_dim // 4:
+            raise TypeError(
+                "exl3_ngram_4bit weight must have dtype torch.int16 and row width "
+                f"{1 + head_dim // 4}"
+            )
+        if weight_scale is None:
+            raise TypeError("exl3_ngram_4bit weight_scale (head_bias) is required")
+        if tuple(weight_scale.shape) != (
+            head_count,
+            head_dim,
+        ) or weight_scale.dtype not in (torch.float16, torch.bfloat16):
+            raise TypeError(
+                "exl3_ngram_4bit weight_scale must be the head_bias of shape "
+                f"{(head_count, head_dim)} and dtype float16 or bfloat16"
+            )
+        if weight_scale_2 is not None:
+            raise ValueError("exl3_ngram_4bit lookup does not accept weight_scale_2")
 
     for name, tensor in (
         ("weight_scale", weight_scale),
@@ -170,7 +243,7 @@ def lookup(
         assert weight_scale is not None
         dequantized = selected.reshape(live_tokens, head_count, head_dim).float()
         dequantized = dequantized * weight_scale.float().reshape(1, 1, 1)
-    else:
+    elif mode == _NVFP4_MODE:
         assert weight_scale is not None and weight_scale_2 is not None
         selected_scales, _ = _selected_rows(
             weight_scale, live_ids, shard_start=shard_start
@@ -179,6 +252,13 @@ def lookup(
             selected.reshape(live_tokens, head_count, head_dim // 2),
             selected_scales.reshape(live_tokens, head_count, head_dim // 16),
             weight_scale_2,
+            head_dim=head_dim,
+        )
+    else:
+        assert weight_scale is not None
+        dequantized = _dequantize_selected_exl3_ngram_4bit(
+            selected.reshape(live_tokens, head_count, 1 + head_dim // 4),
+            weight_scale,
             head_dim=head_dim,
         )
     dequantized = dequantized.to(output_dtype)

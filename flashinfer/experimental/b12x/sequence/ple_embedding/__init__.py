@@ -6,7 +6,8 @@
 A ``PreparationSession`` admits the declaration and returns the prepared plan
 required by ``bind``. Geometry tensors are borrowed, not replaced.
 ``run`` hashes tokens, gathers selected rows from the local table shard, applies
-inline dequantization for FP8 or NVFP4, and writes a BF16 embedding contribution.
+inline dequantization for FP8, NVFP4, or ExLlamaV3 ``exl3_ngram_4bit`` rows,
+and writes a BF16 embedding contribution.
 ``io_uring`` uses ``DiskTable`` with O_DIRECT to stage only the current batch.
 Its host-I/O ``run`` produces fixed GPU outputs outside capture; graphs may
 then consume those outputs without performing disk reads.
@@ -50,12 +51,13 @@ META = OpMeta(
         "run",
         "is_supported",
     ),
-    dtypes=("bf16", "fp8_e4m3", "nvfp4", "int64"),
+    dtypes=("bf16", "fp8_e4m3", "nvfp4", "exl3_ngram_4bit", "int64"),
     archs=("sm80", "sm86", "sm89", "sm120a", "sm121a"),
     recipes=(
         "packed_eos_bounded_bf16",
         "packed_eos_bounded_fp8_per_tensor",
         "packed_eos_bounded_nvfp4_group16",
+        "packed_eos_bounded_exl3_ngram_4bit",
     ),
     requires=("triton",),
     provenance=Provenance(
@@ -66,7 +68,8 @@ META = OpMeta(
     test_path="tests/experimental/b12x/sequence/test_ple_embedding.py",
     since="1.3.0",
     notes=(
-        "FP8 E4M3 and NVFP4 tables remain quantized in persistent storage; "
+        "FP8 E4M3, NVFP4, and ExLlamaV3 exl3_ngram_4bit tables remain "
+        "quantized in persistent storage; "
         "only selected local rows are dequantized. The expressed API is one "
         "opaque hash, local-shard gather, and inline-dequantization operation. "
         "Device-resident, CUDA-mapped host, and io_uring-staged checkpoint "

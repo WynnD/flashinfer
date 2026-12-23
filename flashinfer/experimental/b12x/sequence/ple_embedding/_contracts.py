@@ -33,15 +33,22 @@ if TYPE_CHECKING:
 
 
 _SIGNED_INT64_MAX = (1 << 63) - 1
-QuantMode = Literal["bf16", "fp8_e4m3_per_tensor", "nvfp4_group16"]
+QuantMode = Literal[
+    "bf16",
+    "fp8_e4m3_per_tensor",
+    "nvfp4_group16",
+    "exl3_ngram_4bit",
+]
 TableMemory = Literal["device", "mapped_host", "io_uring"]
 _BF16_MODE: QuantMode = "bf16"
 _FP8_QUANT_MODE: QuantMode = "fp8_e4m3_per_tensor"
 _NVFP4_QUANT_MODE: QuantMode = "nvfp4_group16"
+_EXL3_NGRAM_4BIT_MODE: QuantMode = "exl3_ngram_4bit"
 _SUPPORTED_MODES: tuple[QuantMode, ...] = (
     _BF16_MODE,
     _FP8_QUANT_MODE,
     _NVFP4_QUANT_MODE,
+    _EXL3_NGRAM_4BIT_MODE,
 )
 _SUPPORTED_TABLE_MEMORY: tuple[TableMemory, ...] = (
     "device",
@@ -121,8 +128,10 @@ class Caps:
     """Serving capacity, hash geometry, and persistent table storage policy.
 
     ``quant_mode`` selects BF16 rows, FP8 E4M3 rows with one BF16
-    ``weight_scale``, or packed group-16 NVFP4 rows with FP8 E4M3
-    ``weight_scale`` blocks and one FP32 ``weight_scale_2`` global scale.
+    ``weight_scale``, packed group-16 NVFP4 rows with FP8 E4M3
+    ``weight_scale`` blocks and one FP32 ``weight_scale_2`` global scale, or
+    ExLlamaV3 ``exl3_ngram_4bit`` int16 rows whose FP16/BF16 ``weight_scale``
+    is the per-head ``head_bias`` with no ``weight_scale_2``.
     ``scale_dtype`` is validated against the selected storage format.
     ``table_memory="mapped_host"`` places row payloads and row-associated
     scales in CUDA-mapped, write-combined host memory while scalar scales stay
@@ -220,6 +229,18 @@ class Caps:
                     "FP8 per-table PLE scale must use torch.bfloat16, got "
                     f"{scale_dtype}"
                 )
+        elif quant_mode == _EXL3_NGRAM_4BIT_MODE:
+            if self.head_dim % 4:
+                raise ValueError(
+                    f"exl3_ngram_4bit PLE head_dim={self.head_dim} must be "
+                    "divisible by 4"
+                )
+            scale_dtype = torch.bfloat16 if scale_dtype is None else scale_dtype
+            if scale_dtype not in (torch.float16, torch.bfloat16):
+                raise TypeError(
+                    "exl3_ngram_4bit head_bias scale must use torch.float16 or "
+                    f"torch.bfloat16, got {scale_dtype}"
+                )
         else:
             scale_dtype = torch.float8_e4m3fn if scale_dtype is None else scale_dtype
             if scale_dtype != torch.float8_e4m3fn:
@@ -263,7 +284,8 @@ class TableLayout:
     For FP8, ``weight_scale`` is the BF16 per-table scale and
     ``weight_scale_2`` is absent. For NVFP4, ``weight_scale`` contains one FP8
     E4M3 block scale per group of 16 values and ``weight_scale_2`` is the FP32
-    global scale.
+    global scale. For ``exl3_ngram_4bit``, weight rows are int16 n-gram words
+    and ``weight_scale`` is the FP16/BF16 ``[head_count, head_dim]`` head bias.
     """
 
     caps: Caps
@@ -420,6 +442,18 @@ def storage_layout(caps: Caps, *, geometry: Geometry | None = None) -> TableLayo
         weight_shape = (shard_size, caps.head_dim)
         weight_dtype = torch.float8_e4m3fn
         weight_scale_shape = (1,)
+        weight_scale_dtype = caps.scale_dtype
+        weight_scale_2_shape = None
+        weight_scale_2_dtype = None
+    elif caps.quant_mode == _EXL3_NGRAM_4BIT_MODE:
+        words = 1 + caps.head_dim // 4
+        weight_shape = (
+            (caps.max_tokens * caps.head_count, words)
+            if caps.table_memory == "io_uring"
+            else (shard_size, words)
+        )
+        weight_dtype = torch.int16
+        weight_scale_shape = (caps.head_count, caps.head_dim)
         weight_scale_dtype = caps.scale_dtype
         weight_scale_2_shape = None
         weight_scale_2_dtype = None

@@ -307,6 +307,87 @@ def _nvfp4_lookup_kernel(
     )
 
 
+@triton.jit
+def _exl3_ngram_4bit_lookup_kernel(
+    weight_ptr,
+    head_bias_ptr,
+    ids_ptr,
+    num_tokens_ptr,
+    out_ptr,
+    MAX_TOKENS: tl.constexpr,
+    HEAD_COUNT: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    EMBEDDING_DIM: tl.constexpr,
+    TABLE_VOCAB_SIZE: tl.constexpr,
+    SHARD_START: tl.constexpr,
+    SHARD_END: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    COMPACT_ROWS: tl.constexpr = False,
+):
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    columns = tl.arange(0, BLOCK_D)
+    column_mask = columns < HEAD_DIM
+    num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
+    token_live = (token < num_tokens) & (num_tokens >= 0) & (num_tokens <= MAX_TOKENS)
+    id_offset = token.to(tl.int64) * HEAD_COUNT + head.to(tl.int64)
+    embedding_id = tl.load(ids_ptr + id_offset, mask=token_live, other=-1).to(tl.int64)
+    local = (
+        token_live
+        & (embedding_id >= SHARD_START)
+        & (embedding_id < SHARD_END)
+        & (embedding_id < TABLE_VOCAB_SIZE)
+    )
+    local_row = tl.where(
+        local,
+        embedding_id - tl.full((), SHARD_START, tl.int64),
+        0,
+    ).to(tl.int64)
+    if COMPACT_ROWS:
+        local_row = id_offset
+    words_per_row = 1 + HEAD_DIM // 4
+    row_base = local_row * tl.full((), words_per_row, tl.int64)
+    raw_scale = tl.load(weight_ptr + row_base, mask=local, other=0)
+    scale = raw_scale.to(tl.float16, bitcast=True).to(tl.float32)
+
+    state = tl.zeros((BLOCK_D,), dtype=tl.int64)
+    for j in tl.static_range(4):
+        q = columns - j
+        q = tl.where(q < 0, q + HEAD_DIM, q)
+        word = tl.load(
+            weight_ptr + row_base + (1 + q // 4).to(tl.int64),
+            mask=local & column_mask,
+            other=0,
+        ).to(tl.int32)
+        nibble = ((word & 0xFFFF) >> ((q & 3) * 4)) & 0xF
+        state = state | (nibble.to(tl.int64) << (4 * j))
+    prod = (state * 0x83DCD12D) & 0xFFFFFFFF
+    bsum = (
+        (prod & 0xFF)
+        + ((prod >> 8) & 0xFF)
+        + ((prod >> 16) & 0xFF)
+        + ((prod >> 24) & 0xFF)
+    )
+    val_f32 = (1024 + bsum).to(tl.float32) * 0.00676727294921875 + (-10.3828125)
+    val = val_f32.to(tl.float16).to(tl.float32)
+    bias = tl.load(
+        head_bias_ptr + head.to(tl.int64) * HEAD_DIM + columns.to(tl.int64),
+        mask=column_mask,
+        other=0.0,
+    ).to(tl.float32)
+    dequantized = (val * scale + bias).to(tl.bfloat16)
+    out_offset = (
+        token.to(tl.int64) * EMBEDDING_DIM
+        + head.to(tl.int64) * HEAD_DIM
+        + columns.to(tl.int64)
+    )
+    tl.store(
+        out_ptr + out_offset,
+        tl.where(local, dequantized, 0.0),
+        mask=column_mask,
+    )
+
+
 @torch.library.custom_op(
     "b12x::ple_embedding_pipeline",
     mutates_args=("scratch", "out"),

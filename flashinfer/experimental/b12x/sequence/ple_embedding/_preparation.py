@@ -84,6 +84,11 @@ def _resolve_software_fp8(device) -> bool:
 def _lookup_constants(query, *, software_fp8: bool = False):
     sizes, offsets, _, padded = query.geometry
     shard_size = padded // query.tp_size
+    block_d = (
+        1 << (query.head_dim - 1).bit_length()
+        if query.quant_mode == "exl3_ngram_4bit"
+        else 128
+    )
     base = (
         query.max_tokens,
         query.head_count,
@@ -92,10 +97,10 @@ def _lookup_constants(query, *, software_fp8: bool = False):
         offsets[-1] + sizes[-1],
         query.tp_rank * shard_size,
         (query.tp_rank + 1) * shard_size,
-        128,
+        block_d,
         query.table_memory == "io_uring",
     )
-    if query.quant_mode == "bf16":
+    if query.quant_mode in ("bf16", "exl3_ngram_4bit"):
         return base
     return (*base, bool(software_fp8))
 
@@ -122,13 +127,18 @@ def compile_embedding(
         "bf16": torch.bfloat16,
         "fp8_e4m3_per_tensor": fp8_dtype,
         "nvfp4_group16": torch.uint8,
+        "exl3_ngram_4bit": torch.int16,
     }[query.quant_mode]
-    dtypes = (
-        weight_dtype,
-        fp8_dtype if query.quant_mode == "nvfp4_group16" else torch.bfloat16,
-        torch.float32,
-        torch.bfloat16,
-    )
+    if query.quant_mode == "exl3_ngram_4bit":
+        bias_dtype = torch.float16 if query.scale_dtype == "float16" else torch.bfloat16
+        dtypes = (weight_dtype, bias_dtype, torch.float32, torch.bfloat16)
+    else:
+        dtypes = (
+            weight_dtype,
+            fp8_dtype if query.quant_mode == "nvfp4_group16" else torch.bfloat16,
+            torch.float32,
+            torch.bfloat16,
+        )
     pointers = tuple(
         _CompilePointer(dtype, alignment)
         for dtype, alignment in zip(dtypes, query.lookup_alignments)
@@ -145,16 +155,26 @@ def compile_embedding(
             kernels._fp8_lookup_kernel,
             (pointers[0], pointers[1], ids, num_tokens, pointers[3]),
         )
+    elif query.quant_mode == "exl3_ngram_4bit":
+        kernel, operands = (
+            kernels._exl3_ngram_4bit_lookup_kernel,
+            (pointers[0], pointers[1], ids, num_tokens, pointers[3]),
+        )
     else:
         kernel, operands = (
             kernels._nvfp4_lookup_kernel,
             (*pointers[:3], ids, num_tokens, pointers[3]),
         )
+    lookup_grid = (
+        (query.max_tokens, query.head_count)
+        if query.quant_mode == "exl3_ngram_4bit"
+        else (query.max_tokens, query.head_count, (query.head_dim + 127) // 128)
+    )
     with torch.cuda.device(ordinal):
         lookup = kernel.warmup(
             *operands,
             *_lookup_constants(query, software_fp8=sw_fp8),
-            grid=(query.max_tokens, query.head_count, (query.head_dim + 127) // 128),
+            grid=lookup_grid,
             num_warps=4,
         )
     gather = None
@@ -221,6 +241,8 @@ class _EmbeddingState:
         elif q.quant_mode == "fp8_e4m3_per_tensor":
             w_op = weight.view(torch.uint8) if self.software_fp8 else weight
             operands = (w_op, weight_scale, ids, num_tokens, out)
+        elif q.quant_mode == "exl3_ngram_4bit":
+            operands = (weight, weight_scale, ids, num_tokens, out)
         else:
             s_op = weight_scale.view(torch.uint8) if self.software_fp8 else weight_scale
             operands = (weight, s_op, weight_scale_2, ids, num_tokens, out)
@@ -326,6 +348,9 @@ def make_plan(
     )
     layout = storage_layout(caps, geometry=inputs.geometry)
     hash_query = query_from_geometry(layout._hash_layout.caps, inputs, invocation)
+    scale_dtype_name = (
+        None if caps.scale_dtype is None else str(caps.scale_dtype).split(".")[-1]
+    )
     query = PleEmbeddingQuery(
         **HASH_TUNING.encode_query(hash_query),
         quant_mode=caps.quant_mode,
@@ -335,6 +360,7 @@ def make_plan(
         tp_size=caps.tp_size,
         tp_rank=caps.tp_rank,
         lookup_alignments=invocation.get("lookup_alignments", (16, 16, 16, 16)),
+        scale_dtype=scale_dtype_name,
     )
 
     def compile_jobs(config, device):
@@ -375,7 +401,11 @@ def make_plan(
             hash_state,
             lookup,
             _lookup_constants(query, software_fp8=sw_fp8),
-            (query.head_count, (query.head_dim + 127) // 128),
+            (
+                (query.head_count,)
+                if query.quant_mode == "exl3_ngram_4bit"
+                else (query.head_count, (query.head_dim + 127) // 128)
+            ),
             gather,
             software_fp8=sw_fp8,
         )

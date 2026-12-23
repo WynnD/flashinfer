@@ -17,6 +17,7 @@ class PleEmbeddingQuery(PleHashQuery):
     tp_size: int
     tp_rank: int
     lookup_alignments: tuple[int, ...] = (16, 16, 16, 16)
+    scale_dtype: str | None = "bfloat16"
 
     def __post_init__(self):
         super().__post_init__()
@@ -31,7 +32,12 @@ def _validate_query(query, device):
     if not isinstance(query, PleEmbeddingQuery):
         raise TypeError("query must be PleEmbeddingQuery")
     HASH_TUNING.validate_query(query, device)
-    if query.quant_mode not in {"bf16", "fp8_e4m3_per_tensor", "nvfp4_group16"}:
+    if query.quant_mode not in {
+        "bf16",
+        "fp8_e4m3_per_tensor",
+        "nvfp4_group16",
+        "exl3_ngram_4bit",
+    }:
         raise ValueError("unsupported PLE table quantization")
     if query.table_memory not in {"device", "mapped_host", "io_uring"}:
         raise ValueError("unsupported PLE table storage")
@@ -53,6 +59,13 @@ def _validate_query(query, device):
         raise ValueError("TP-local PLE weight extent must fit signed int64 indexing")
     if query.quant_mode == "nvfp4_group16" and query.head_dim % 16:
         raise ValueError("NVFP4 table head_dim must be divisible by 16")
+    if query.quant_mode == "exl3_ngram_4bit":
+        if query.head_dim % 4:
+            raise ValueError("exl3_ngram_4bit table head_dim must be divisible by 4")
+        if query.scale_dtype not in ("float16", "bfloat16"):
+            raise ValueError(
+                "exl3_ngram_4bit head_bias scale dtype must be float16 or bfloat16"
+            )
     if len(query.lookup_alignments) != 4 or any(
         type(value) is not int or value not in (1, 2, 4, 8, 16)
         for value in query.lookup_alignments
@@ -67,7 +80,7 @@ TUNING = replace(
         query_type=PleEmbeddingQuery,
         backend="triton",
     ),
-    query_schema_version=22,
+    query_schema_version=23,
     validate_query=_validate_query,
 )
 

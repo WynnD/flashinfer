@@ -185,6 +185,17 @@ def _clamped_relu2_bf16(
     return out
 
 
+@cute.jit
+def _silu_mul_bf16(g: Float32, u: Float32) -> Float32:
+    """Gated SiLU activation with one BF16 rounding.
+
+    Computes ``round_bf16((g / (1 + exp(-g))) * u)`` in FP32 and returns the
+    rounded value widened back to FP32, matching the Qwen3.8 SwiGLU reference.
+    """
+    sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-g, fastmath=False))
+    return round_satfinite_bf16_f32(g * sig * u)
+
+
 class Hadamard128Kernel:
     """Vectorized 64-bit load/store warp-shuffle 128-point orthonormal WHT."""
 
@@ -558,6 +569,98 @@ class Hadamard128ExpertClampedRelu2BridgeKernel:
                 _store4_f32(out + base_bytes, e0 * f, e1 * f, e2 * f, e3 * f, False)
 
 
+class Hadamard128ExpertSwiGLUBridgeKernel:
+    """Vectorized fused pair of post-W13 H128 * svh -> SiLU(gate) * up -> * down_suh -> pre-W2 H128."""
+
+    def __init__(self, warps_per_cta: int = 4):
+        self.warps_per_cta = int(warps_per_cta)
+
+    @cute.jit
+    def __call__(
+        self,
+        gate_in: Int64,
+        up_in: Int64,
+        gate_svh: Int64,
+        up_svh: Int64,
+        down_suh: Int64,
+        expert_ids: cute.Pointer,
+        out: Int64,
+        num_flat_rows: Int32,
+        chunks_per_row: Int32,
+        stream: cuda.CUstream,
+    ):
+        total_chunks = num_flat_rows * chunks_per_row
+        grid_x = (total_chunks + Int32(self.warps_per_cta - 1)) // Int32(
+            self.warps_per_cta
+        )
+        self.kernel(
+            gate_in,
+            up_in,
+            gate_svh,
+            up_svh,
+            down_suh,
+            expert_ids,
+            out,
+            total_chunks,
+            chunks_per_row,
+        ).launch(
+            grid=(grid_x, 1, 1), block=(self.warps_per_cta * 32, 1, 1), stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        gate_in: Int64,
+        up_in: Int64,
+        gate_svh: Int64,
+        up_svh: Int64,
+        down_suh: Int64,
+        expert_ids: cute.Pointer,
+        out: Int64,
+        total_chunks: Int32,
+        chunks_per_row: Int32,
+    ):
+        cta_x, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        warp = Int32(tid) >> Int32(5)
+        lane = Int32(tid) & Int32(31)
+        chunk = Int32(cta_x) * Int32(self.warps_per_cta) + warp
+        if chunk < total_chunks:
+            flat_row = chunk // chunks_per_row
+            chunk_in_row = chunk - flat_row * chunks_per_row
+            expert = Int32(expert_ids[flat_row])
+            width_bytes = Int64(chunks_per_row) * Int64(256)
+            col_bytes = Int64(chunk_in_row * 128 + lane * 4) * Int64(2)
+            base_bytes = Int64(flat_row) * width_bytes + col_bytes
+            if expert < Int32(0):
+                st_global_v2_u32(out + base_bytes, Uint32(0), Uint32(0))
+            else:
+                gv0, gv1, gv2, gv3 = _load4_f32(gate_in + base_bytes, False)
+                gb0, gb1, gb2, gb3 = _wht128_warp(gv0, gv1, gv2, gv3, lane)
+                uv0, uv1, uv2, uv3 = _load4_f32(up_in + base_bytes, False)
+                ub0, ub1, ub2, ub3 = _wht128_warp(uv0, uv1, uv2, uv3, lane)
+                s_bytes = Int64(expert) * width_bytes + col_bytes
+                gs0, gs1, gs2, gs3 = _load4_f32(gate_svh + s_bytes, False)
+                us0, us1, us2, us3 = _load4_f32(up_svh + s_bytes, False)
+                g0 = gb0 * gs0
+                g1 = gb1 * gs1
+                g2 = gb2 * gs2
+                g3 = gb3 * gs3
+                u0 = ub0 * us0
+                u1 = ub1 * us1
+                u2 = ub2 * us2
+                u3 = ub3 * us3
+                a0 = _silu_mul_bf16(g0, u0)
+                a1 = _silu_mul_bf16(g1, u1)
+                a2 = _silu_mul_bf16(g2, u2)
+                a3 = _silu_mul_bf16(g3, u3)
+                su0, su1, su2, su3 = _load4_f32(down_suh + s_bytes, False)
+                e0, e1, e2, e3 = _wht128_warp(
+                    a0 * su0, a1 * su1, a2 * su2, a3 * su3, lane
+                )
+                _store4_f32(out + base_bytes, e0, e1, e2, e3, False)
+
+
 class Hadamard128ExpertPostReduceKernel:
     """Vectorized fused post-W2 H128 * w2_svh[e] * topk_weights[t, k], summed over k -> BF16/FP16 [T, K]."""
 
@@ -683,6 +786,30 @@ def _compile_expert_bridge(device_index: int):
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "lib.hadamard_128_expert_bridge", 3, ()
+            ),
+        )
+
+
+@program_cache(scope="process")
+def _compile_expert_swiglu_bridge(device_index: int):
+    entry = Hadamard128ExpertSwiGLUBridgeKernel()
+    cache_key = ("expert_swiglu_bridge", device_index)
+    raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=cache_key)
+    with torch.cuda.device(device_index):
+        return compile_cute(
+            entry,
+            Int64(16),
+            Int64(16),
+            Int64(16),
+            Int64(16),
+            Int64(16),
+            make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4),
+            Int64(16),
+            Int32(1),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "lib.hadamard_128_expert_swiglu_bridge", 3, ()
             ),
         )
 
@@ -872,6 +999,101 @@ def had_r_128_expert_clamped_relu2_bridge(
                 Int32(inp.shape[1] // 128),
                 Float32(cs),
                 Float32(1.0 / cs),
+                current_cuda_stream(),
+            ),
+        )
+
+
+def had_r_128_expert_swiglu_bridge(
+    gate_in: torch.Tensor,
+    up_in: torch.Tensor,
+    gate_svh: torch.Tensor,
+    up_svh: torch.Tensor,
+    down_suh: torch.Tensor,
+    expert_ids: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Fused post-W13 H128 * svh -> SiLU(gate) * up -> * down_suh -> pre-W2 H128.
+
+    Inputs are FP16 ``[flat_rows, I]`` gate/up projections, per-expert FP16
+    ``[E, I]`` post-gate/up/down scales, flat int32 expert IDs, and an FP16
+    ``[flat_rows, I]`` pre-W2 output. Rows with a negative expert ID are zeroed.
+    """
+    name = "had_r_128_expert_swiglu_bridge"
+    _validate_cuda_tensor(gate_in, name=f"{name} gate_in", align_bytes=8)
+    dev = gate_in.device
+    _validate_cuda_tensor(up_in, name=f"{name} up_in", device=dev, align_bytes=8)
+    _validate_cuda_tensor(out, name=f"{name} out", device=dev, align_bytes=8)
+    _validate_cuda_tensor(gate_svh, name=f"{name} gate_svh", device=dev, align_bytes=8)
+    _validate_cuda_tensor(up_svh, name=f"{name} up_svh", device=dev, align_bytes=8)
+    _validate_cuda_tensor(down_suh, name=f"{name} down_suh", device=dev, align_bytes=8)
+    _validate_cuda_tensor(
+        expert_ids, name=f"{name} expert_ids", device=dev, align_bytes=4
+    )
+    if (
+        gate_in.dtype != torch.float16
+        or up_in.dtype != torch.float16
+        or gate_svh.dtype != torch.float16
+        or up_svh.dtype != torch.float16
+        or down_suh.dtype != torch.float16
+        or out.dtype != torch.float16
+    ):
+        raise TypeError(
+            f"{name} requires float16 gate_in, up_in, gate_svh, up_svh, down_suh, and out"
+        )
+    if expert_ids.dtype != torch.int32:
+        raise TypeError(f"{name} expert_ids must be int32, got {expert_ids.dtype}")
+    if (
+        gate_in.ndim != 2
+        or gate_in.shape[1] % 128 != 0
+        or tuple(up_in.shape) != tuple(gate_in.shape)
+        or tuple(out.shape) != tuple(gate_in.shape)
+    ):
+        raise ValueError(
+            f"{name} requires matching 2D [flat_rows, I] gate_in, up_in, and out "
+            f"with I % 128 == 0, got gate_in={tuple(gate_in.shape)} "
+            f"up_in={tuple(up_in.shape)} out={tuple(out.shape)}"
+        )
+    scale_shape = (gate_svh.shape[0] if gate_svh.ndim == 2 else -1, gate_in.shape[1])
+    if (
+        gate_svh.ndim != 2
+        or up_svh.ndim != 2
+        or down_suh.ndim != 2
+        or tuple(gate_svh.shape) != scale_shape
+        or tuple(up_svh.shape) != scale_shape
+        or tuple(down_suh.shape) != scale_shape
+    ):
+        raise ValueError(
+            f"{name} requires gate_svh, up_svh, and down_suh of shape "
+            f"[E, {gate_in.shape[1]}], got gate_svh={tuple(gate_svh.shape)} "
+            f"up_svh={tuple(up_svh.shape)} down_suh={tuple(down_suh.shape)}"
+        )
+    if int(expert_ids.numel()) != int(gate_in.shape[0]):
+        raise ValueError(
+            f"{name} expert_ids numel ({expert_ids.numel()}) must match "
+            f"gate_in rows ({gate_in.shape[0]})"
+        )
+    if gate_in.numel() == 0:
+        return
+    with torch.cuda.device(dev):
+        compiled = _compile_expert_swiglu_bridge(dev.index)
+        run_compiled(
+            compiled,
+            (
+                Int64(gate_in.data_ptr()),
+                Int64(up_in.data_ptr()),
+                Int64(gate_svh.data_ptr()),
+                Int64(up_svh.data_ptr()),
+                Int64(down_suh.data_ptr()),
+                make_ptr(
+                    Int32,
+                    expert_ids.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=4,
+                ),
+                Int64(out.data_ptr()),
+                Int32(gate_in.shape[0]),
+                Int32(gate_in.shape[1] // 128),
                 current_cuda_stream(),
             ),
         )

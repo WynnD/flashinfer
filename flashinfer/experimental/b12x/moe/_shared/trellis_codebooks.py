@@ -2,8 +2,9 @@
 
 A ``trellis_t256`` tile stores 256 tail-biting codes whose 16-bit decode
 windows are interpreted by one codebook. Supported uniform bitrates are integer
-``2, 3, 4, 5, 6`` bpw and ExLlamaV3 half-bit ``1.5, 2.5, 3.5`` bpw (``mul1``
-only). Four checkpoint-declarable codebooks and one W4A8 release law are
+``1, 2, 3, 4, 5, 6`` bpw (1 bpw ``mul1`` only) and ExLlamaV3 half-bit
+``1.5, 2.5, 3.5`` bpw (``mul1`` only). Four checkpoint-declarable codebooks and
+one W4A8 release law are
 defined:
 
 - ``mcg``: multiplicative congruential decode (multiplier ``0xCBAC1FED``)
@@ -11,8 +12,8 @@ defined:
   K2/K3/K4/K5/K6.
 - ``mul1``: ExLlamaV3 ``cb == 2`` table-free decode (multiplier ``0x83DCD12D``,
   four-byte sum via ``dp4a`` biased by ``0x6400``, affine FP16 FMA with
-  ``0x1eee`` and ``0xc931``); defined for integer K2/K3/K4/K5/K6 and half-bit
-  K1.5/K2.5/K3.5.
+  ``0x1eee`` and ``0xc931``); defined for integer K1/K2/K3/K4/K5/K6 and
+  half-bit K1.5/K2.5/K3.5.
 - ``lut_e4m3``: integer permutation of each decode window followed by a
   fixed E4M3 value table; defined for K2/K3/K4.
 - ``lut_fp16``: integer permutation followed by a piecewise-linear FP16 value
@@ -41,9 +42,9 @@ from typing import TypeAlias
 
 TrellisBits: TypeAlias = int | float
 
-TRELLIS256_INTEGER_BITS: tuple[int, ...] = (2, 3, 4, 5, 6)
+TRELLIS256_INTEGER_BITS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
 TRELLIS256_HALF_BITS: tuple[float, ...] = (1.5, 2.5, 3.5)
-TRELLIS256_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+TRELLIS256_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
 
 MCG = "mcg"
 MUL1 = "mul1"
@@ -182,7 +183,7 @@ def trellis_planner_weight_bits(bits: TrellisBits) -> int:
 def encode_trellis_rate_nibble(bits: TrellisBits) -> int:
     """Encode a supported trellis bitrate into one 4-bit rate-table nibble.
 
-    Integer bitrates 2..6 store their integer value (bit 3 clear). Half-bit
+    Integer bitrates 1..6 store their integer value (bit 3 clear). Half-bit
     rates 1.5, 2.5, 3.5 set bit 3 alongside ``half_bits`` (3, 5, 7 -> 0xB, 0xD,
     0xF), remaining disjoint from all integer and pair-kind nibbles.
     """
@@ -273,9 +274,9 @@ def normalize_w4a8_arm_codebook(codebook: str) -> str:
 def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
     """Reject (codebook, bitrate) pairs the decoders do not define.
 
-    Half-bit rates (1.5, 2.5, 3.5 bpw) are defined only for ``mul1``. Integer
-    ``mcg`` and ``mul1`` decode K2..K6; the lookup-table and procedural-NPK
-    codebooks are defined only on their construction ranges.
+    1 bpw and half-bit rates (1.5, 2.5, 3.5 bpw) are defined only for ``mul1``.
+    Integer ``mcg`` and ``mul1`` decode K1..K6; the lookup-table and
+    procedural-NPK codebooks are defined only on their construction ranges.
     """
 
     if codebook == LUT_E4M3:
@@ -288,6 +289,11 @@ def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
         if is_half_bit_trellis(canonical):
             raise ValueError(
                 f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
+                f"got codebook {codebook!r}"
+            )
+        if canonical == 1:
+            raise ValueError(
+                f"1-bit trellis rate is defined only for 'mul1', "
                 f"got codebook {codebook!r}"
             )
         if canonical not in (2, 3, 4):
@@ -305,6 +311,11 @@ def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
                 f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
                 f"got codebook {codebook!r}"
             )
+        if canonical == 1:
+            raise ValueError(
+                f"1-bit trellis rate is defined only for 'mul1', "
+                f"got codebook {codebook!r}"
+            )
         if canonical not in (5, 6):
             raise ValueError("lut_fp16 is defined only for uniform K5/K6")
         return
@@ -320,10 +331,19 @@ def validate_codebook_bits(codebook: str, bits: TrellisBits) -> None:
                 f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
                 f"got codebook {codebook!r}"
             )
+        if canonical == 1:
+            raise ValueError(
+                f"1-bit trellis rate is defined only for 'mul1', "
+                f"got codebook {codebook!r}"
+            )
         if canonical not in (2, 3, 4, 5):
             raise ValueError("procedural_npk is defined only for K2/K3/K4/K5")
         return
     canonical = normalize_trellis_bits(bits)
+    if canonical == 1 and codebook != MUL1:
+        raise ValueError(
+            f"1-bit trellis rate is defined only for 'mul1', got codebook {codebook!r}"
+        )
     if is_half_bit_trellis(canonical) and codebook != MUL1:
         raise ValueError(
             f"half-bit trellis rate {canonical} bpw is defined only for 'mul1', "
